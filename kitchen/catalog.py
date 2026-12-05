@@ -1,10 +1,11 @@
-"""Ingredient catalog: seed data, fuzzy name resolution, dietary rule checks, stores."""
+"""Ingredient catalog: seed data, in-memory cache, fuzzy name resolution, dietary rule checks."""
 
 from __future__ import annotations
 
 import re
 import sqlite3
-from typing import Any
+from types import MappingProxyType
+from typing import Any, Mapping
 
 from .db import KitchenError, jdumps, jloads, new_id, utc_now
 
@@ -36,20 +37,18 @@ DIET_FORBIDS = {
     "pescetarian": {"meat"},
     "vegan": {"meat", "fish", "dairy", "egg", "honey"},
 }
-INGREDIENT_COLUMNS = (
-    "name", "synonyms", "category", "section", "base_unit", "g_per_piece", "density_g_per_ml",
-    "shelf_life_days", "opened_shelf_life_days", "freezer_days", "storage", "allergens", "animal",
-    "kcal", "protein_g", "carbs_g", "fat_g", "nutrient_source", "price_cents", "pack_qty", "is_staple",
-)
-
-
 CUTS = ("filetseite", "filets", "filet", "portionen", "portion", "teilstücke", "teilstück", "kerne", "stücke", "scheiben",
         "würfel", "streifen", "seite", "s", "n", "e")
-STORAGE_WORDS = {"kühlschrank": "fridge", "fridge": "fridge", "kühl": "fridge", "gekühlt": "fridge", "tiefkühler": "freezer",
-                 "gefrierschrank": "freezer", "tk": "freezer", "freezer": "freezer", "eisfach": "freezer", "tiefkühltruhe": "freezer",
-                 "tiefgekühlt": "freezer", "vorrat": "pantry", "schrank": "pantry", "vorratsschrank": "pantry", "pantry": "pantry",
-                 "keller": "pantry", "cabinet": "pantry", "speisekammer": "pantry", "other": "pantry", "regal": "pantry",
-                 "trocken": "pantry", "raumtemperatur": "pantry"}
+STORAGE_WORDS = {
+    "kühlschrank": "fridge", "fridge": "fridge", "kühl": "fridge", "gekühlt": "fridge",
+    "tiefkühler": "freezer", "gefrierschrank": "freezer", "tk": "freezer", "freezer": "freezer",
+    "eisfach": "freezer", "tiefkühltruhe": "freezer", "tiefgekühlt": "freezer",
+    "vorrat": "pantry", "schrank": "pantry", "vorratsschrank": "pantry", "pantry": "pantry",
+    "keller": "pantry", "cabinet": "pantry", "speisekammer": "pantry", "other": "pantry",
+    "regal": "pantry", "trocken": "pantry", "raumtemperatur": "pantry",
+}
+_NON_WORD_RE = re.compile(r"[^\w\s']")
+_FOLD_TABLE = str.maketrans({"ä": "a", "ö": "o", "ü": "u", "ß": "ss"})
 
 
 def only_cuts(rest: str) -> bool:
@@ -65,7 +64,7 @@ def only_cuts(rest: str) -> bool:
 
 
 def fold(text: str) -> str:
-    return text.replace("ä", "a").replace("ö", "o").replace("ü", "u").replace("ß", "ss")
+    return text.translate(_FOLD_TABLE)
 
 
 def storage_code(value: str | None) -> str | None:
@@ -73,9 +72,7 @@ def storage_code(value: str | None) -> str | None:
 
 
 def norm(text: str) -> str:
-    text = text.casefold().replace("-", "").replace("’", "'")
-    text = re.sub(r"[^\w\s']", " ", text)
-    return " ".join(text.split())
+    return " ".join(_NON_WORD_RE.sub(" ", text.casefold().replace("-", "").replace("’", "'")).split())
 
 
 def variants(q: str) -> list[str]:
@@ -87,10 +84,13 @@ def variants(q: str) -> list[str]:
     forms = [last]
     for suffix in ("nen", "en", "er", "n", "e", "s"):
         if last.endswith(suffix) and len(last) - len(suffix) >= 3:
-            forms.append(last[: -len(suffix)])
+            forms.append(last[:-len(suffix)])
     if last.endswith("äpfel"):
         forms.append(last[:-5] + "apfel")
-    return list(dict.fromkeys(" ".join(words[:-1] + [f]) for f in forms))
+    prefix = " ".join(words[:-1])
+    if not prefix:
+        return list(dict.fromkeys(forms))
+    return list(dict.fromkeys(f"{prefix} {f}" for f in forms))
 
 
 def load_seed(conn: sqlite3.Connection) -> int:
@@ -104,25 +104,36 @@ def _load_supplies(conn: sqlite3.Connection) -> int:
     if (conn.execute("SELECT value FROM meta WHERE key = 'supply_seed'").fetchone() or [None])[0] == stamp:
         return 0
     now = utc_now()
+    insert_rows = []
+    update_rows = []
+    synonym_updates = []
     for item in SUPPLIES:
-        values = {"synonyms": jdumps(item["synonyms"]), "category": item["category"], "section": SUPPLY_SECTION,
-                  "price_cents": item["price_cents"], "restock_days": item["restock_days"],
-                  "restock_per_person": int(item["per_person"])}
-        conn.execute(
-            "INSERT OR IGNORE INTO ingredient (id, name, base_unit, pack_qty, storage, allergens, animal, is_supply, is_builtin, "
-            f"details_known, created_at, updated_at, {', '.join(values)}) VALUES (?, ?, 'pc', 1, 'pantry', '[]', NULL, 1, 1, 1, ?, ?, "
-            f"{', '.join('?' for _ in values)})", [new_id("ing"), item["name"], now, now, *values.values()])
-        conn.execute(
-            f"UPDATE ingredient SET is_supply = 1, details_known = 1, base_unit = 'pc', pack_qty = 1, allergens = '[]', animal = NULL, "
-            f"{', '.join(f'{k} = ?' for k in values)}, updated_at = ? WHERE name = ? COLLATE NOCASE",
-            [*values.values(), now, item["name"]])
-        # Items an agent created earlier under a synonym ("Klopapier" as a 'food') become supplies too.
-        labels = [label.casefold() for label in item["synonyms"]]
-        conn.execute(
-            "UPDATE ingredient SET is_supply = 1, details_known = 1, base_unit = 'pc', pack_qty = 1, allergens = '[]', animal = NULL, "
-            f"section = ?, category = coalesce(category, ?), restock_days = ?, restock_per_person = ?, updated_at = ? "
-            f"WHERE is_builtin = 0 AND is_supply = 0 AND lower(name) IN ({', '.join('?' for _ in labels)})",
-            [SUPPLY_SECTION, item["category"], item["restock_days"], int(item["per_person"]), now, *labels])
+        syns_json = jdumps(item["synonyms"])
+        per_p = int(item["per_person"])
+        insert_rows.append((new_id("ing"), item["name"], now, now, syns_json, item["category"], SUPPLY_SECTION,
+                            item["price_cents"], item["restock_days"], per_p))
+        update_rows.append((syns_json, item["category"], SUPPLY_SECTION, item["price_cents"],
+                            item["restock_days"], per_p, now, item["name"]))
+        for label in item["synonyms"]:
+            synonym_updates.append((SUPPLY_SECTION, item["category"], item["restock_days"], per_p, now, label.casefold()))
+    conn.executemany(
+        "INSERT OR IGNORE INTO ingredient (id, name, base_unit, pack_qty, storage, allergens, animal, is_supply, is_builtin, "
+        "details_known, created_at, updated_at, synonyms, category, section, price_cents, restock_days, restock_per_person) "
+        "VALUES (?, ?, 'pc', 1, 'pantry', '[]', NULL, 1, 1, 1, ?, ?, ?, ?, ?, ?, ?, ?)",
+        insert_rows,
+    )
+    conn.executemany(
+        "UPDATE ingredient SET is_supply = 1, details_known = 1, base_unit = 'pc', pack_qty = 1, allergens = '[]', animal = NULL, "
+        "synonyms = ?, category = ?, section = ?, price_cents = ?, restock_days = ?, restock_per_person = ?, updated_at = ? "
+        "WHERE name = ? COLLATE NOCASE",
+        update_rows,
+    )
+    conn.executemany(
+        "UPDATE ingredient SET is_supply = 1, details_known = 1, base_unit = 'pc', pack_qty = 1, allergens = '[]', animal = NULL, "
+        "section = ?, category = coalesce(category, ?), restock_days = ?, restock_per_person = ?, updated_at = ? "
+        "WHERE is_builtin = 0 AND is_supply = 0 AND lower(name) = ?",
+        synonym_updates,
+    )
     conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('supply_seed', ?)", (stamp,))
     return len(SUPPLIES)
 
@@ -135,95 +146,134 @@ def _load_food(conn: sqlite3.Connection) -> int:
     except ImportError:
         return 0
     now = utc_now()
-    for item in SEED:
-        values = {
-            "name": item["name"], "synonyms": jdumps(item.get("synonyms") or []), "category": item.get("category"),
-            "section": item.get("section"), "base_unit": item["base_unit"], "g_per_piece": item.get("g_per_piece"),
-            "density_g_per_ml": item.get("density_g_per_ml"), "shelf_life_days": item.get("shelf_life_days"),
-            "opened_shelf_life_days": item.get("opened_shelf_life_days"), "freezer_days": item.get("freezer_days"),
-            "storage": item.get("storage") or "pantry", "allergens": jdumps(item.get("allergens") or []),
-            "animal": item.get("animal"), "kcal": item.get("kcal"), "protein_g": item.get("protein_g"),
-            "carbs_g": item.get("carbs_g"), "fat_g": item.get("fat_g"), "nutrient_source": "builtin_approx",
-            "price_cents": item.get("price_cents"), "pack_qty": item.get("pack_qty"), "is_staple": int(bool(item.get("is_staple"))),
-        }
-        conn.execute(
-            f"INSERT OR IGNORE INTO ingredient (id, {', '.join(values)}, is_builtin, created_at, updated_at) "
-            f"VALUES (?, {', '.join('?' for _ in values)}, 1, ?, ?)",
-            [new_id("ing")] + list(values.values()) + [now, now],
+    rows = [
+        (
+            new_id("ing"), item["name"], jdumps(item.get("synonyms") or []), item.get("category"),
+            item.get("section"), item["base_unit"], item.get("g_per_piece"), item.get("density_g_per_ml"),
+            item.get("shelf_life_days"), item.get("opened_shelf_life_days"), item.get("freezer_days"),
+            item.get("storage") or "pantry", jdumps(item.get("allergens") or []), item.get("animal"),
+            item.get("kcal"), item.get("protein_g"), item.get("carbs_g"), item.get("fat_g"), "builtin_approx",
+            item.get("price_cents"), item.get("pack_qty"), int(bool(item.get("is_staple"))), now, now,
         )
+        for item in SEED
+    ]
+    conn.executemany(
+        "INSERT OR IGNORE INTO ingredient (id, name, synonyms, category, section, base_unit, g_per_piece, density_g_per_ml, "
+        "shelf_life_days, opened_shelf_life_days, freezer_days, storage, allergens, animal, kcal, protein_g, carbs_g, fat_g, "
+        "nutrient_source, price_cents, pack_qty, is_staple, is_builtin, created_at, updated_at) "
+        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,?,?)",
+        rows,
+    )
     return len(SEED)
 
 
-def ingredient_row(row: sqlite3.Row | dict) -> dict[str, Any]:
+def ingredient_row(row: sqlite3.Row | dict) -> Mapping[str, Any]:
     item = dict(row)
-    item["synonyms"] = jloads(item.get("synonyms"), [])
-    item["allergens"] = jloads(item.get("allergens"), [])
-    return item
+    item["synonyms"] = tuple(jloads(item.get("synonyms"), ()))
+    item["allergens"] = tuple(jloads(item.get("allergens"), ()))
+    return MappingProxyType(item)
 
 
 class Catalog:
+    """In-memory cached view of the household's ingredient table."""
+
     def __init__(self, conn: sqlite3.Connection) -> None:
         self.conn = conn
-        self._terms: list[tuple[str, str]] | None = None
-        self._stamp: tuple | None = None
+        self._version = 0
+        self._loaded = False
+        self._by_id: dict[str, Mapping[str, Any]] = {}
+        self._terms: list[tuple[str, str]] = []
+        self._exact: dict[str, str] = {}
+        self._profiles: dict[str, tuple[Any, tuple[str, ...]]] = {}
+        self._known: list[tuple[str, str]] = []
+
+    def invalidate(self) -> None:
+        self._loaded = False
+        self._version += 1
+
+    def stamp(self) -> int:
+        if not self._loaded:
+            self._load()
+        return self._version
+
+    def _load(self) -> None:
+        by_id: dict[str, Mapping[str, Any]] = {}
+        terms: list[tuple[str, str]] = []
+        exact: dict[str, str] = {}
+        profiles: dict[str, tuple[Any, tuple[str, ...]]] = {}
+        known: list[tuple[str, str]] = []
+        for row in self.conn.execute("SELECT * FROM ingredient"):
+            ing = ingredient_row(row)
+            iid = ing["id"]
+            by_id[iid] = ing
+            profiles[iid] = (ing["animal"], tuple(sorted(ing["allergens"])))
+            for label in (ing["name"], *ing["synonyms"]):
+                t = norm(label)
+                terms.append((t, iid))
+                exact[t] = iid
+                if len(t) >= 4 and " " not in t:
+                    known.append((fold(t), iid))
+        self._by_id = by_id
+        self._terms = terms
+        self._exact = exact
+        self._profiles = profiles
+        self._known = known
+        self._loaded = True
 
     def terms(self) -> list[tuple[str, str]]:
-        stamp = self.conn.execute("SELECT count(*), max(updated_at) FROM ingredient").fetchone()
-        stamp = tuple(stamp)
-        if self._terms is None or stamp != self._stamp:
-            terms: list[tuple[str, str]] = []
-            for row in self.conn.execute("SELECT id, name, synonyms FROM ingredient"):
-                for term in [row["name"], *jloads(row["synonyms"], [])]:
-                    terms.append((norm(term), row["id"]))
-            self._terms, self._stamp = terms, stamp
+        if not self._loaded:
+            self._load()
         return self._terms
 
-    def get(self, ingredient_id: str) -> dict[str, Any]:
-        row = self.conn.execute("SELECT * FROM ingredient WHERE id = ?", (ingredient_id,)).fetchone()
-        if row is None:
+    def get(self, ingredient_id: str) -> Mapping[str, Any]:
+        if not self._loaded:
+            self._load()
+        ing = self._by_id.get(ingredient_id)
+        if ing is None:
             raise KitchenError("not_found", "Zutat nicht gefunden.", {"ingredient_id": ingredient_id})
-        return ingredient_row(row)
+        return ing
 
     def candidates(self, name: str) -> tuple[str | None, list[str]]:
         """(exact or head-noun match, other plausible matches)."""
+        if not self._loaded:
+            self._load()
         q = norm(name)
-        terms = self.terms()
-        exact = {t: i for t, i in terms}
-        for v in variants(q):
-            if v in exact:
-                return exact[v], []
+        q_vars = variants(q)
+        for v in q_vars:
+            hit = self._exact.get(v)
+            if hit is not None:
+                return hit, []
         # Head noun: "bio hähnchenbrust" -> "hähnchenbrust"; longest suffix term wins.
-        # Head noun: "bio hähnchenbrust" -> "hähnchenbrust"; longest suffix term wins. A food word in front of the head
-        # makes it a different product ("haselnussmilch" is not Milch, "sojajoghurt" is not Joghurt).
-        profile: dict[str, tuple] = {}
-        for row in self.conn.execute("SELECT id, animal, allergens FROM ingredient"):
-            profile[row["id"]] = (row["animal"], tuple(sorted(jloads(row["allergens"], []))))
-        known = [(fold(t), i) for t, i in terms if len(t) >= 4 and " " not in t]
+        # A food word in front of the head makes it a different product ("haselnussmilch" != Milch).
         best: tuple[int, str] | None = None
-        for v in variants(q):
-            for term, ing_id in terms:
+        for v in q_vars:
+            for term, ing_id in self._terms:
                 if len(term) >= 4 and v.endswith(term) and (best is None or len(term) > best[0]):
-                    prefix = v[: -len(term)].strip()
-                    last = fold(prefix.split()[-1]) if prefix.split() else ""
+                    prefix = v[:-len(term)].strip()
+                    last = fold(prefix.split()[-1]) if prefix else ""
                     if len(last) >= 4 and not v.endswith(" " + term) and any(
-                            (fk.startswith(last) or last.startswith(fk) or last.endswith(fk)) and profile.get(ki) != profile.get(ing_id)
-                            for fk, ki in known):
-                        continue  # the modifier changes diet class or allergens: a different product
+                        (fk.startswith(last) or last.startswith(fk) or last.endswith(fk))
+                        and self._profiles.get(ki) != self._profiles.get(ing_id)
+                        for fk, ki in self._known
+                    ):
+                        continue
                     best = (len(term), ing_id)
         if best:
             return best[1], []
-        # The query is part of known names: "sahne" -> Schlagsahne, Kochsahne ...
-        containing = sorted({i for t, i in terms if len(q) >= 3 and any(v in t for v in variants(q))})
-        if len(containing) == 1:
-            return containing[0], []
-        if containing:
-            return None, containing
+        if len(q) >= 3:
+            containing = sorted({i for t, i in self._terms if any(v in t for v in q_vars)})
+            if len(containing) == 1:
+                return containing[0], []
+            if containing:
+                return None, containing
         # A known name followed only by a cut word: "putenbrustfilet" -> Putenbrust, "walnusskerne" -> Walnüsse.
-        inner = max(((len(t), i) for t, i in terms if len(t) >= 5 and any(v.startswith(t) and only_cuts(v[len(t):]) for v in variants(q))),
-                    default=None)
-        if inner:
-            return inner[1], []
-        return None, []
+        inner: tuple[int, str] | None = None
+        for v in q_vars:
+            for j in range(5, len(v)):
+                tid = self._exact.get(v[:j])
+                if tid is not None and only_cuts(v[j:]) and (inner is None or j > inner[0]):
+                    inner = (j, tid)
+        return (inner[1], []) if inner else (None, [])
 
     def resolve(self, name: str, *, create: bool = True, details: dict[str, Any] | None = None,
                 kind_hint: str | None = None) -> dict[str, Any]:
@@ -250,8 +300,6 @@ class Catalog:
         if details.get("non_food"):
             return self._create_supply(clean, details)
         base = details.get("base_unit") or {"ml": "ml", "pc": "pc"}.get(kind_hint or "", "g")
-        if base == "pc" and details.get("g_per_piece") is None and kind_hint == "pc":
-            base = "pc"
         values = {
             "name": clean, "synonyms": jdumps(details.get("synonyms") or []),
             "category": details.get("category"), "section": details.get("section") or "Drogerie & Sonstiges",
@@ -265,13 +313,13 @@ class Catalog:
             "is_staple": int(bool(details.get("is_staple"))),
         }
         known = int(details.get("allergens") is not None and details.get("animal", "unset") != "unset")
-        now = utc_now()
-        ing_id = new_id("ing")
+        now, ing_id = utc_now(), new_id("ing")
         self.conn.execute(
             f"INSERT INTO ingredient (id, {', '.join(values)}, details_known, created_at, updated_at) "
             f"VALUES (?, {', '.join('?' for _ in values)}, ?, ?, ?)",
-            [ing_id] + list(values.values()) + [known, now, now],
+            [ing_id, *values.values(), known, now, now],
         )
+        self.invalidate()
         return self.get(ing_id)
 
     def _create_supply(self, name: str, details: dict[str, Any]) -> dict[str, Any]:
@@ -281,7 +329,9 @@ class Catalog:
             "is_supply, restock_days, restock_per_person, details_known, created_at, updated_at) "
             "VALUES (?, ?, ?, ?, 'Drogerie & Sonstiges', 'pc', 1, 'pantry', '[]', ?, 1, ?, ?, 1, ?, ?)",
             (ing_id, name, jdumps(details.get("synonyms") or []), details.get("category") or "Haushalt",
-             details.get("price_cents"), details.get("lasts_days") or 30, int(details.get("per_person", True)), now, now))
+             details.get("price_cents"), details.get("lasts_days") or 30, int(details.get("per_person", True)), now, now),
+        )
+        self.invalidate()
         return self.get(ing_id)
 
     def _fill_unknown(self, ing: dict[str, Any], details: dict[str, Any]) -> None:
@@ -302,21 +352,16 @@ class Catalog:
             updates["updated_at"] = utc_now()
             self.conn.execute(
                 f"UPDATE ingredient SET {', '.join(f'{k} = ?' for k in updates)} WHERE id = ?",
-                list(updates.values()) + [ing["id"]],
+                [*updates.values(), ing["id"]],
             )
+            self.invalidate()
 
 
 def _allergen_codes(values: list[str]) -> list[str]:
-    codes = []
-    for value in values:
-        code = ALLERGEN_WORDS.get(norm(value), norm(value))
-        if code not in codes:
-            codes.append(code)
-    return codes
+    return list(dict.fromkeys(ALLERGEN_WORDS.get(norm(v), norm(v)) for v in values))
 
 
 def parse_restriction(kind: str, value: str) -> tuple[str, str]:
-    """Normalize what the user said into (kind, value) the rule check understands."""
     v = norm(value)
     if v in DIETS:
         return "diet", DIETS[v]
@@ -327,14 +372,10 @@ def parse_restriction(kind: str, value: str) -> tuple[str, str]:
     if kind == "diet":
         raise KitchenError("validation_error", f"Unbekannte Ernährungsform „{value}“.",
                            {"known": ["vegetarisch", "vegan", "pescetarisch", "kein Schwein"]})
-    # Anything else is an exclusion of an ingredient or category by name.
-    if kind in ("allergy", "intolerance"):
-        return kind, v
-    return "exclude", v
+    return (kind, v) if kind in ("allergy", "intolerance") else ("exclude", v)
 
 
 def violations(ing: dict[str, Any], restrictions: list[dict[str, Any]]) -> list[str]:
-    """Human-readable reasons why an ingredient breaks a hard rule."""
     if ing.get("is_supply"):
         return []
     reasons = []

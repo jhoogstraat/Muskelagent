@@ -8,11 +8,10 @@ from typing import Any
 from .catalog import norm, unknown_details, violations
 from .core import action, envelope
 from .db import KitchenError, jdumps, jloads, new_id, utc_now
-from .pantry import PantryMixin
 from .units import fmt_qty, parse_item, to_base
 
 
-class RecipeMixin(PantryMixin):
+class RecipeMixin:
     def recipe(self, recipe_id: str) -> dict[str, Any]:
         row = self.conn.execute("SELECT * FROM recipe WHERE id = ?", (recipe_id,)).fetchone()
         if row is None:

@@ -1,4 +1,4 @@
-"""SQLite storage: schema, migrations, change log for undo, clock and ids."""
+"""SQLite storage: schema, migrations, indexes, change log for undo, history pruning, clock and ids."""
 
 from __future__ import annotations
 
@@ -193,6 +193,23 @@ CREATE TABLE IF NOT EXISTS offer_cache (
 );
 """
 
+INDEXES = """
+CREATE INDEX IF NOT EXISTS idx_lot_active ON lot (status, ingredient_id);
+CREATE INDEX IF NOT EXISTS idx_res_lot ON reservation (lot_id, status);
+CREATE INDEX IF NOT EXISTS idx_res_slot ON reservation (slot_id, status);
+CREATE INDEX IF NOT EXISTS idx_res_item ON reservation (shopping_item_id, status);
+CREATE INDEX IF NOT EXISTS idx_ri_recipe ON recipe_ingredient (recipe_id, position);
+CREATE INDEX IF NOT EXISTS idx_slot_plan ON meal_slot (plan_id, status);
+CREATE INDEX IF NOT EXISTS idx_slot_date ON meal_slot (status, date_on);
+CREATE INDEX IF NOT EXISTS idx_trip_status ON shopping_trip (status, planned_on);
+CREATE INDEX IF NOT EXISTS idx_trip_plan ON shopping_trip (plan_id);
+CREATE INDEX IF NOT EXISTS idx_item_trip ON shopping_item (trip_id, status);
+CREATE INDEX IF NOT EXISTS idx_price_obs ON price_observation (ingredient_id, observed_on DESC);
+CREATE INDEX IF NOT EXISTS idx_change_event ON change_log (event_id);
+CREATE INDEX IF NOT EXISTS idx_cook_date ON cook_log (cooked_on);
+CREATE INDEX IF NOT EXISTS idx_event_undo ON event (undone, occurred_ts DESC);
+"""
+
 
 class KitchenError(Exception):
     """Domain error returned to the agent with a stable code."""
@@ -205,7 +222,6 @@ class KitchenError(Exception):
 
 
 def new_id(prefix: str) -> str:
-    # Time-ordered, readable, unique enough for one household.
     return f"{prefix}_{int(time.time() * 1000):x}{secrets.token_hex(3)}"
 
 
@@ -234,16 +250,19 @@ def connect(path: Path) -> sqlite3.Connection:
     path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(path, isolation_level=None, check_same_thread=False, timeout=10)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA page_size=2048")
+    conn.execute("PRAGMA auto_vacuum=INCREMENTAL")
     conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA synchronous=NORMAL")
     conn.execute("PRAGMA foreign_keys=ON")
     conn.execute("PRAGMA busy_timeout=10000")
+    conn.execute("PRAGMA temp_store=MEMORY")
+    conn.execute("PRAGMA cache_size=-4000")
     return conn
 
 
-# Schema changes after version 1, applied in order. SCHEMA above is the version-1 baseline.
 MIGRATIONS: dict[int, str] = {
     2: """
-    -- Household supplies (non-food that needs restocking): counted in packs, no best-before, learned restock interval.
     ALTER TABLE ingredient ADD COLUMN is_supply INTEGER NOT NULL DEFAULT 0;
     ALTER TABLE ingredient ADD COLUMN restock_days REAL;
     ALTER TABLE ingredient ADD COLUMN restock_per_person INTEGER NOT NULL DEFAULT 1;
@@ -261,22 +280,21 @@ MIGRATIONS: dict[int, str] = {
 
 def migrate(conn: sqlite3.Connection) -> None:
     version = conn.execute("PRAGMA user_version").fetchone()[0]
-    if version >= SCHEMA_VERSION:
-        return
-    if version < 1:
-        conn.executescript(SCHEMA)
-        version = 1
-    for target in range(version + 1, SCHEMA_VERSION + 1):
-        conn.executescript(MIGRATIONS[target])
-    # Undo triggers snapshot a table's columns, so they are rebuilt whenever columns change.
-    for table in TRACKED_TABLES:
-        for op in "iud":
-            conn.execute(f"DROP TRIGGER IF EXISTS {table}_log_{op}")
-        _install_change_triggers(conn, table)
-    now = utc_now()
-    conn.execute("INSERT OR IGNORE INTO household (id, created_at, updated_at) VALUES (1, ?, ?)", (now, now))
-    conn.execute("INSERT OR IGNORE INTO current_event (k, event_id) VALUES (1, NULL)")
-    conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+    if version < SCHEMA_VERSION:
+        if version < 1:
+            conn.executescript(SCHEMA)
+            version = 1
+        for target in range(version + 1, SCHEMA_VERSION + 1):
+            conn.executescript(MIGRATIONS[target])
+        for table in TRACKED_TABLES:
+            for op in "iud":
+                conn.execute(f"DROP TRIGGER IF EXISTS {table}_log_{op}")
+            _install_change_triggers(conn, table)
+        now = utc_now()
+        conn.execute("INSERT OR IGNORE INTO household (id, created_at, updated_at) VALUES (1, ?, ?)", (now, now))
+        conn.execute("INSERT OR IGNORE INTO current_event (k, event_id) VALUES (1, NULL)")
+        conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+    conn.executescript(INDEXES)
 
 
 def _install_change_triggers(conn: sqlite3.Connection, table: str) -> None:
@@ -316,11 +334,21 @@ def revert_event(conn: sqlite3.Connection, event_id: str) -> int:
     return len(rows)
 
 
+def prune_history(conn: sqlite3.Connection, *, dedup_cutoff: float, keep_undo_events: int = 80) -> None:
+    """Reclaim storage by clearing expired dedup result blobs and trimming old undo logs."""
+    conn.execute("UPDATE event SET result = NULL WHERE result IS NOT NULL AND occurred_ts < ?", (dedup_cutoff,))
+    conn.execute("DELETE FROM change_log WHERE event_id IN (SELECT id FROM event WHERE undone = 1)")
+    conn.execute(
+        "DELETE FROM change_log WHERE event_id NOT IN ("
+        "SELECT id FROM event WHERE undone = 0 ORDER BY occurred_ts DESC LIMIT ?"
+        ")",
+        (keep_undo_events,),
+    )
+
+
 def jloads(value: str | None, default: Any = None) -> Any:
-    if value is None:
-        return default
-    return json.loads(value)
+    return default if value is None else json.loads(value)
 
 
 def jdumps(value: Any) -> str:
-    return json.dumps(value, ensure_ascii=False, sort_keys=True, default=str)
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str)

@@ -9,11 +9,10 @@ from typing import Any
 from .catalog import norm
 from .core import MEAL_LABEL, action, envelope
 from .db import KitchenError, jdumps, new_id, utc_now
-from .shopping import ShoppingMixin
 from .units import fmt_qty, parse_item, to_base
 
 
-class CookingMixin(ShoppingMixin):
+class CookingMixin:
     def _guess_meal_type(self) -> str:
         hour = self.clock.now().hour
         return "breakfast" if hour < 11 else "lunch" if hour < 16 else "dinner"

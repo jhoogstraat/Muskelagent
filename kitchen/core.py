@@ -11,8 +11,9 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .catalog import Catalog, load_seed, norm, parse_restriction
-from .db import Clock, KitchenError, connect, jdumps, jloads, migrate, new_id, revert_event, utc_now
-from .offers import OfferService
+from .db import (Clock, KitchenError, connect, jdumps, jloads, migrate,
+                 new_id, prune_history, revert_event, utc_now)
+from .offers import OfferService, OfferStore
 from .units import eur
 
 DEDUP_SECONDS = 120
@@ -30,6 +31,7 @@ MEAL_SHARE = {"breakfast": 0.25, "lunch": 0.35, "dinner": 0.35, "snack": 0.05}
 NUTRIENTS = {"kcal": "kcal", "kalorien": "kcal", "energie": "kcal", "protein": "protein_g", "eiweiß": "protein_g",
              "eiweiss": "protein_g", "protein_g": "protein_g", "kohlenhydrate": "carbs_g", "carbs": "carbs_g",
              "carbs_g": "carbs_g", "fett": "fat_g", "fat": "fat_g", "fat_g": "fat_g"}
+_DATE_DMY_RE = re.compile(r"(\d{1,2})\.(\d{1,2})\.?(\d{2,4})?")
 
 
 def envelope(summary: str, data: Any = None, *, next_actions: list | None = None, ask_user: list | None = None,
@@ -55,20 +57,26 @@ def action(tool: str, when: str, args: dict | None = None, consent: bool = False
 
 
 class KitchenBase:
-    def __init__(self, db_path: Path, *, offers_file: Path | None = None, auto_refresh: bool = True) -> None:
+    def __init__(self, db_path: Path, *, offers_file: Path | None = None, auto_refresh: bool = True,
+                 offer_store: OfferStore | None = None) -> None:
         self.db_path = db_path
         self.conn = connect(db_path)
         migrate(self.conn)
         self.lock = threading.RLock()
+        self._cmd_count = 0
         self.catalog = Catalog(self.conn)
         with self.lock:
             self.conn.execute("BEGIN IMMEDIATE")
-            load_seed(self.conn)
+            if load_seed(self.conn):
+                self.catalog.invalidate()
             self.conn.execute("COMMIT")
         self.clock = Clock(self.household()["timezone"])
-        self.offers = OfferService(self.conn, self.catalog, db_path=db_path, offers_file=offers_file, auto_refresh=auto_refresh,
-                                   tz=self.clock.tz)
-        self.offers.startup()
+        store = offer_store or OfferStore(db_path, conn=self.conn, offers_file=offers_file, auto_refresh=auto_refresh)
+        self.offers = OfferService(store, self.catalog, tz=self.clock.tz)
+
+    def close(self) -> None:
+        with self.lock:
+            self.conn.close()
 
     # --- running tools ---------------------------------------------------------------------
     def read(self, fn: Callable[[], dict[str, Any]]) -> dict[str, Any]:
@@ -79,10 +87,11 @@ class KitchenBase:
     def command(self, tool: str, args: dict[str, Any], fn: Callable[[], dict[str, Any]]) -> dict[str, Any]:
         """Atomic, logged, undoable. Identical repeats within two minutes return the first result."""
         with self.lock:
+            now_ts = time.time()
             digest = hashlib.sha256(f"{tool}|{jdumps(args)}".encode()).hexdigest()
             previous = self.conn.execute(
                 "SELECT result FROM event WHERE args_hash = ? AND undone = 0 AND occurred_ts > ? ORDER BY occurred_ts DESC LIMIT 1",
-                (digest, time.time() - DEDUP_SECONDS),
+                (digest, now_ts - DEDUP_SECONDS),
             ).fetchone()
             if previous and previous["result"]:
                 result = jloads(previous["result"])
@@ -96,11 +105,18 @@ class KitchenBase:
                 self.conn.execute("UPDATE current_event SET event_id = NULL WHERE k = 1")
                 self.conn.execute(
                     "INSERT INTO event (id, tool, args, args_hash, result, summary, occurred_at, occurred_ts) VALUES (?,?,?,?,?,?,?,?)",
-                    (event_id, tool, jdumps(args), digest, jdumps(result), result.get("summary"), utc_now(), time.time()),
+                    (event_id, tool, jdumps(args), digest, jdumps(result), result.get("summary"), utc_now(), now_ts),
                 )
+                self._cmd_count += 1
+                pruned = self._cmd_count % 10 == 0
+                if pruned:
+                    prune_history(self.conn, dedup_cutoff=now_ts - DEDUP_SECONDS)
                 self.conn.execute("COMMIT")
+                if pruned:
+                    self.conn.execute("PRAGMA incremental_vacuum(32)")
             except BaseException:
                 self.conn.execute("ROLLBACK")
+                self.catalog.invalidate()
                 raise
             return result
 
@@ -120,6 +136,8 @@ class KitchenBase:
             except BaseException:
                 self.conn.execute("ROLLBACK")
                 raise
+            finally:
+                self.catalog.invalidate()
             return envelope(
                 f"Rückgängig gemacht: {event['summary'] or event['tool']}",
                 {"undone_tool": event["tool"], "undone_at": event["occurred_at"]},
@@ -131,26 +149,28 @@ class KitchenBase:
         return self.clock.today()
 
     def parse_day(self, text: str | None, ref: dt.date | None = None) -> dt.date | None:
-        """ISO date, heute/morgen/übermorgen, or a weekday name (next occurrence from ref)."""
         if text is None or str(text).strip() == "":
             return None
-        value = norm(str(text))
+        raw = str(text).strip()
+        value = norm(raw)
         if not value:
             raise KitchenError("validation_error", f"Datum „{text}“ verstehe ich nicht.")
         ref = ref or self.today()
         try:
-            return dt.date.fromisoformat(str(text).strip()[:10])
+            return dt.date.fromisoformat(raw[:10])
         except ValueError:
             pass
         relative = {"heute": 0, "today": 0, "morgen": 1, "tomorrow": 1, "übermorgen": 2, "gestern": -1, "yesterday": -1}
         if value in relative:
             return self.today() + dt.timedelta(days=relative[value])
-        word = value.split()[-1] if value.split()[0] in ("am", "on", "nächsten", "next") else value.split()[0]
-        for names in (WEEKDAYS, WEEKDAYS_EN):
-            for index, name in enumerate(names):
-                if len(word) >= 2 and name.startswith(word):
-                    return ref + dt.timedelta(days=(index - ref.weekday()) % 7)
-        match = re.match(r"(\d{1,2})\.(\d{1,2})\.?(\d{2,4})?", str(text).strip())
+        parts = value.split()
+        word = parts[-1] if parts[0] in ("am", "on", "nächsten", "next") else parts[0]
+        if len(word) >= 2:
+            for names in (WEEKDAYS, WEEKDAYS_EN):
+                for index, name in enumerate(names):
+                    if name.startswith(word):
+                        return ref + dt.timedelta(days=(index - ref.weekday()) % 7)
+        match = _DATE_DMY_RE.match(raw)
         if match:
             year = int(match.group(3) or ref.year)
             year = year + 2000 if year < 100 else year
@@ -159,7 +179,7 @@ class KitchenBase:
             except ValueError as err:
                 raise KitchenError("validation_error", f"Das Datum „{text}“ gibt es nicht.") from err
             if not match.group(3) and day < ref - dt.timedelta(days=120):
-                day = day.replace(year=day.year + 1)  # "3.1." said in late December means next January
+                day = day.replace(year=day.year + 1)
             return day
         raise KitchenError("validation_error", f"Datum „{text}“ verstehe ich nicht.",
                            {"examples": ["2026-11-25", "morgen", "Dienstag", "25.11."]})
@@ -190,9 +210,8 @@ class KitchenBase:
         return [dict(r) for r in self.conn.execute("SELECT * FROM member WHERE is_active = 1 ORDER BY created_at")]
 
     def restrictions(self) -> list[dict[str, Any]]:
-        rows = self.conn.execute(
-            "SELECT r.*, m.name AS member_name FROM restriction r LEFT JOIN member m ON m.id = r.member_id ORDER BY r.created_at")
-        return [dict(r) for r in rows]
+        return [dict(r) for r in self.conn.execute(
+            "SELECT r.*, m.name AS member_name FROM restriction r LEFT JOIN member m ON m.id = r.member_id ORDER BY r.created_at")]
 
     def servings_default(self) -> float:
         members = self.members()
@@ -205,10 +224,8 @@ class KitchenBase:
         return [dict(r) for r in self.conn.execute("SELECT * FROM store ORDER BY name")]
 
     def allowed_stores(self, only: list[str] | None = None) -> tuple[dict[str, int], list[str]]:
-        """Stores the optimizer may use -> visit cost, plus the preferred ones."""
         hh = self.household()
         rows = self.store_rows()
-        chains = self.offers.chains()
         if only:
             names = [self.match_chain(n) for n in only]
             return {n: hh["visit_cost_cents"] for n in names}, names
@@ -217,7 +234,7 @@ class KitchenBase:
                        + (100 if r["stance"] == "neutral" else 0)
                        for r in rows if r["stance"] != "avoid"}
             return allowed, [r["name"] for r in rows if r["stance"] == "preferred"]
-        return {c: hh["visit_cost_cents"] for c in chains}, []
+        return {c: hh["visit_cost_cents"] for c in self.offers.chains()}, []
 
     def match_chain(self, name: str) -> str:
         key = norm(name)
@@ -238,9 +255,10 @@ class KitchenBase:
     def nutrients_for(ing: dict[str, Any], qty: float) -> dict[str, float] | None:
         if ing.get("kcal") is None:
             return None
-        if ing["base_unit"] == "g":
+        base = ing["base_unit"]
+        if base == "g":
             grams = qty
-        elif ing["base_unit"] == "ml":
+        elif base == "ml":
             grams = qty * (ing.get("density_g_per_ml") or 1.0)
         else:
             if not ing.get("g_per_piece"):
@@ -255,7 +273,6 @@ class KitchenBase:
             changes: list[str] = []
             warnings: list[str] = []
             now = utc_now()
-            hh = self.household()
             for m in args.get("members") or []:
                 name = (m.get("name") or "").strip()
                 if not name:
@@ -289,20 +306,18 @@ class KitchenBase:
                 kind, value = parse_restriction(r.get("kind") or "exclude", r.get("value") or "")
                 mid = member_id(r.get("member"))
                 if r.get("remove"):
-                    removed = self.conn.execute("DELETE FROM restriction WHERE kind = ? AND value = ? AND member_id IS ?",
-                                                (kind, value, mid)).rowcount
-                    if removed:
+                    if self.conn.execute("DELETE FROM restriction WHERE kind = ? AND value = ? AND member_id IS ?", (kind, value, mid)).rowcount:
                         changes.append(f"Regel „{r.get('value')}“ entfernt")
                     continue
-                if not self.conn.execute("SELECT 1 FROM restriction WHERE kind = ? AND value = ? AND member_id IS ?",
-                                         (kind, value, mid)).fetchone():
+                if not self.conn.execute("SELECT 1 FROM restriction WHERE kind = ? AND value = ? AND member_id IS ?", (kind, value, mid)).fetchone():
                     self.conn.execute("INSERT INTO restriction (id, member_id, kind, value, created_at) VALUES (?,?,?,?,?)",
                                       (new_id("rst"), mid, kind, value, now))
                     changes.append(f"Regel: {kind} {r.get('value')}")
             for t in args.get("nutrition_targets") or []:
                 nutrient = NUTRIENTS.get(norm(t.get("nutrient") or ""))
                 if not nutrient:
-                    raise KitchenError("validation_error", f"Nährstoff „{t.get('nutrient')}“ unbekannt.", {"known": ["kcal", "protein", "kohlenhydrate", "fett"]})
+                    raise KitchenError("validation_error", f"Nährstoff „{t.get('nutrient')}“ unbekannt.",
+                                       {"known": ["kcal", "protein", "kohlenhydrate", "fett"]})
                 mid = member_id(t.get("member")) or (self.members()[0]["id"] if self.members() else None)
                 if mid is None:
                     mid = new_id("mem")
@@ -314,6 +329,7 @@ class KitchenBase:
                     "ON CONFLICT(member_id, nutrient) DO UPDATE SET daily_min = excluded.daily_min, daily_max = excluded.daily_max",
                     (new_id("tgt"), mid, nutrient, t.get("daily_min"), t.get("daily_max")))
                 changes.append(f"Ziel {nutrient}: {t.get('daily_min') or '–'}–{t.get('daily_max') or '–'} pro Tag")
+            chains = set(self.offers.chains())
             for s in args.get("stores") or []:
                 name = self.match_chain(s.get("name") or "")
                 stance = s.get("stance") or "preferred"
@@ -329,19 +345,18 @@ class KitchenBase:
                     "INSERT INTO store (id, name, stance, visit_cost_cents, created_at, updated_at) VALUES (?,?,?,?,?,?) "
                     "ON CONFLICT(name) DO UPDATE SET stance = excluded.stance, visit_cost_cents = coalesce(excluded.visit_cost_cents, store.visit_cost_cents), updated_at = excluded.updated_at",
                     (new_id("sto"), name, stance, cost, now, now))
-                if name not in self.offers.chains():
+                if name not in chains:
                     warnings.append(f"Für {name} habe ich keine Angebote; Preise dort sind Schätzungen.")
                 changes.append(f"Laden {name}: {stance}")
             for p in args.get("preferences") or []:
-                kind = p.get("kind") or "ingredient"
-                value = norm(p.get("value") or "")
+                kind, value = p.get("kind") or "ingredient", norm(p.get("value") or "")
                 if not value:
                     continue
                 if p.get("remove"):
                     self.conn.execute("DELETE FROM preference WHERE kind = ? AND value = ?", (kind, value))
                     changes.append(f"Vorliebe „{value}“ entfernt")
                     continue
-                weight = 1 if (p.get("like", True)) else -1
+                weight = 1 if p.get("like", True) else -1
                 self.conn.execute(
                     "INSERT INTO preference (id, kind, value, weight, created_at) VALUES (?,?,?,?,?) "
                     "ON CONFLICT(kind, value) DO UPDATE SET weight = excluded.weight", (new_id("prf"), kind, value, weight, now))
@@ -365,9 +380,8 @@ class KitchenBase:
                 updates["updated_at"] = now
                 self.conn.execute(f"UPDATE household SET {', '.join(f'{k} = ?' for k in updates)} WHERE id = 1",
                                   list(updates.values()))
-            overview = self.household_overview()
-            summary = ("Gespeichert: " + "; ".join(changes)) if changes else "Keine Änderung."
-            return envelope(summary, overview, warnings=warnings,
+            return envelope(("Gespeichert: " + "; ".join(changes)) if changes else "Keine Änderung.",
+                            self.household_overview(), warnings=warnings,
                             next_actions=[action("plan_meals", "Wenn der Nutzer jetzt planen möchte")])
         if not any(args.get(k) is not None for k in args):
             return self.read(lambda: envelope("Haushaltsprofil", self.household_overview()))

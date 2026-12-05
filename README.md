@@ -43,7 +43,8 @@ KITCHEN_TOKEN=… .venv/bin/python -m kitchen.server --transport http --host 0.0
 ```
 
 - Database: `~/.local/share/muskelagent/kitchen.sqlite3` (`--db` / `KITCHEN_DB`).
-- Offers: fetched from Muskelmarkt in the background once a day; `--offers file.json` seeds the cache, `--no-refresh` disables fetching.
+- **Multi-tenancy (multiple households)**: set `KITCHEN_TENANTS="alice=<token1>,bob=<token2>"` (or JSON `{"alice":"<token1>","bob":"<token2>"}`, or `KITCHEN_TENANTS_FILE` / `--tenants`). Each household gets its own isolated SQLite file in `--tenants-dir` (`KITCHEN_TENANTS_DIR`, default `<db-dir>/households/`), while sharing a single `offers.sqlite3` cache so MuskelMarkt is fetched once per day for the entire server. Each house connects via `https://<host>/<its-token>/mcp` or `Authorization: Bearer <its-token>`. In stdio mode, pass `--household <name>`.
+- Offers: fetched from Muskelmarkt in the background once a day using gzip compression and HTTP conditional GET (`ETag` / `Last-Modified`); `--offers file.json` seeds the cache, `--no-refresh` disables fetching.
 - The old command line `python3 offer_mcp_server.py --offers …` still works (it re-launches with `.venv`), so the existing tunnel profile keeps running. `mise run tunnel:configure` updates it to the new command.
 - Claude Desktop / Claude Code (stdio):
 

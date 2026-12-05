@@ -12,7 +12,6 @@ from .core import MEAL_LABEL, MEAL_SHARE, action, envelope
 from .db import KitchenError, jdumps, jloads, new_id, utc_now
 from .offers import offer_pack_in_base
 from .optimizer import ANY, Need, Option, optimize
-from .recipes import RecipeMixin
 from .units import eur, fmt_qty
 
 MEAL_ORDER = {"breakfast": 0, "lunch": 1, "snack": 2, "dinner": 3}
@@ -25,7 +24,7 @@ def _d(value: str | dt.date) -> dt.date:
     return value if isinstance(value, dt.date) else dt.date.fromisoformat(value)
 
 
-class PlanningMixin(RecipeMixin):
+class PlanningMixin:
     # --- request handling -------------------------------------------------------------------
     def _slot_keys(self, req: dict[str, Any]) -> list[tuple[str, str, str]]:
         start = _d(req["start_on"])
@@ -134,7 +133,7 @@ class PlanningMixin(RecipeMixin):
             self.conn.execute(
                 "INSERT INTO meal_plan (id, start_on, end_on, status, revision, request, proposal, created_at, updated_at) "
                 "VALUES (?,?,?,?,?,?,?,?,?)",
-                (plan_id, proposal["period"]["start"], proposal["period"]["end"], "draft", 1, jdumps(req), jdumps(proposal), now, now))
+                (plan_id, proposal["period"]["start"], proposal["period"]["end"], "draft", 1, jdumps(req), "{}", now, now))
             return self._proposal_envelope(proposal)
         return self.command("plan_meals", args, run)
 
@@ -181,8 +180,8 @@ class PlanningMixin(RecipeMixin):
             req["pending"] = True
             revision = plan["revision"] + 1
             proposal = self._compute(req, plan["id"], revision, warnings)
-            self.conn.execute("UPDATE meal_plan SET revision = ?, request = ?, proposal = ?, start_on = ?, end_on = ?, updated_at = ? WHERE id = ?",
-                              (revision, jdumps(req), jdumps(proposal), proposal["period"]["start"], proposal["period"]["end"], utc_now(), plan["id"]))
+            self.conn.execute("UPDATE meal_plan SET revision = ?, request = ?, proposal = '{}', start_on = ?, end_on = ?, updated_at = ? WHERE id = ?",
+                              (revision, jdumps(req), proposal["period"]["start"], proposal["period"]["end"], utc_now(), plan["id"]))
             return self._proposal_envelope(proposal, revised=True)
         return self.command("revise_plan", args, run)
 
@@ -212,8 +211,8 @@ class PlanningMixin(RecipeMixin):
                                    next_actions=[action("revise_plan", "Betroffene Mahlzeiten ersetzen", {"proposal_id": proposal_id})])
             self._materialize(plan["id"], proposal, internal, today)
             req["pending"] = False
-            self.conn.execute("UPDATE meal_plan SET status = 'confirmed', request = ?, proposal = ?, confirmed_at = ?, updated_at = ? WHERE id = ?",
-                              (jdumps(req), jdumps(proposal), utc_now(), utc_now(), plan["id"]))
+            self.conn.execute("UPDATE meal_plan SET status = 'confirmed', request = ?, proposal = '{}', confirmed_at = ?, updated_at = ? WHERE id = ?",
+                              (jdumps(req), utc_now(), utc_now(), plan["id"]))
             trips = proposal["shopping"]
             first = trips[0] if trips else None
             summary = f"Plan bestätigt: {len([m for m in proposal['meals'] if m.get('recipe')])} Mahlzeiten"
@@ -347,9 +346,10 @@ class PlanningMixin(RecipeMixin):
         recipes = {s["recipe_id"]: self.recipe(s["recipe_id"]) for s in slots if s["recipe_id"]}
         exclude_plan = self.conn.execute("SELECT id FROM meal_plan WHERE id = ?", (plan_id,)).fetchone()
         pool = self._pool(plan_id if exclude_plan else None)
+        stock_staples = {l["ingredient_id"] for l in self.lots() if l["staple_level"] in ("full", "low")}
         if not req.get("shopping_days"):
             for _ in range(2):
-                sim = self._simulate(slots, recipes, pool, trip_dates)
+                sim = self._simulate(slots, recipes, pool, trip_dates, stock_staples)
                 late = sorted({p["date"] for p in sim["freshness"]})
                 if not late or len(trip_dates) >= 3:
                     break
@@ -358,7 +358,7 @@ class PlanningMixin(RecipeMixin):
         virtual: list[dict[str, Any]] = []
         trip_results = []
         for index, trip_day in enumerate(trip_dates):
-            sim = self._simulate(slots, recipes, pool + virtual, trip_dates)
+            sim = self._simulate(slots, recipes, pool + virtual, trip_dates, stock_staples)
             needs = sim["trip_needs"].get(index, {})
             staples = sim["staples_missing"] if index == 0 else set()
             result = self._optimize_trip(_d(trip_day), needs, staples, stores, preferred, req["max_stores"])
@@ -370,7 +370,7 @@ class PlanningMixin(RecipeMixin):
                 virtual.append({"id": f"trip{index}:{ing['id']}", "ing": ing["id"], "qty": choice["purchase_qty"],
                                 "from": _d(trip_day), "bb": self.estimated_best_before(ing, ing.get("storage") or "pantry", _d(trip_day)),
                                 "kind": "raw"})
-        final = self._simulate(slots, recipes, pool + virtual, trip_dates)
+        final = self._simulate(slots, recipes, pool + virtual, trip_dates, stock_staples)
         return self._proposal(req, plan_id, revision, slots, recipes, trip_dates, trip_results, final, warnings, restrictions)
 
     def _auto_fill(self, req: dict[str, Any], slots: list[dict[str, Any]], restrictions: list[dict[str, Any]], today: dt.date) -> None:
@@ -406,6 +406,15 @@ class PlanningMixin(RecipeMixin):
         likes = {p["value"] for p in prefs if p["weight"] > 0}
         dislikes = {p["value"] for p in prefs if p["weight"] < 0}
         protein_goal = self.conn.execute("SELECT 1 FROM nutrition_target WHERE nutrient = 'protein_g' AND daily_min IS NOT NULL").fetchone()
+        candidate_meta = [
+            (
+                recipe,
+                [norm(i["ingredient"]["name"]) for i in recipe["ingredients"]],
+                set(recipe["tags"]),
+                3 * self.recipe_summary(recipe)["per_serving"]["protein_g"] if protein_goal else 0.0,
+            )
+            for recipe in candidates
+        ]
         in_plan = [s["recipe_id"] for s in slots if s["recipe_id"]]
         for s in slots:
             if s["lot_id"]:
@@ -418,12 +427,10 @@ class PlanningMixin(RecipeMixin):
             day = _d(slot["date"])
             avoid = set(req.get("avoid", {}).get(slot["key"], []))
             best = None
-            for recipe in candidates:
+            for recipe, names, tags, prot_bonus in candidate_meta:
                 if recipe["id"] in avoid or (recipe["id"] in in_plan and not recipe["is_meal_prep"]):
                     continue
-                score, reasons = 0.0, []
-                names = [norm(i["ingredient"]["name"]) for i in recipe["ingredients"]]
-                tags = set(recipe["tags"])
+                score, reasons = prot_bonus, []
                 breakfast_like = bool(tags & {"frühstück", "breakfast", "fruehstueck"})
                 if (slot["meal_type"] == "breakfast") != breakfast_like:
                     score -= 1500
@@ -449,8 +456,6 @@ class PlanningMixin(RecipeMixin):
                     score -= 600
                 if any(any(l in n for n in names) for l in likes) or tags & likes:
                     score += 100
-                if protein_goal:
-                    score += 3 * self.recipe_summary(recipe)["per_serving"]["protein_g"]
                 key = (score, recipe["name"])
                 if best is None or (key[0] > best[0][0]) or (key[0] == best[0][0] and key[1] < best[0][1]):
                     best = (key, recipe, reasons)
@@ -483,9 +488,15 @@ class PlanningMixin(RecipeMixin):
         return int(ing.get("shelf_life_days") or 7)
 
     def _simulate(self, slots: list[dict[str, Any]], recipes: dict[str, dict[str, Any]], pool: list[dict[str, Any]],
-                  trip_dates: list[str]) -> dict[str, Any]:
-        pool = [dict(p) for p in pool]
-        stock_staples = {l["ingredient_id"] for l in self.lots() if l["staple_level"] in ("full", "low")}
+                  trip_dates: list[str], stock_staples: set[str] | None = None) -> dict[str, Any]:
+        pool_copies = [dict(p) for p in pool]
+        by_ing: dict[str | None, list[dict[str, Any]]] = defaultdict(list)
+        by_id: dict[str, dict[str, Any]] = {}
+        for p in pool_copies:
+            by_ing[p["ing"]].append(p)
+            by_id[p["id"]] = p
+        if stock_staples is None:
+            stock_staples = {l["ingredient_id"] for l in self.lots() if l["staple_level"] in ("full", "low")}
         allocations: dict[str, list[dict[str, Any]]] = defaultdict(list)
         trip_needs: dict[int, dict[str, float]] = defaultdict(lambda: defaultdict(float))
         staples_missing: set[str] = set()
@@ -494,11 +505,11 @@ class PlanningMixin(RecipeMixin):
         for slot in sorted(slots, key=lambda s: (s["date"], MEAL_ORDER[s["meal_type"]])):
             day = _d(slot["date"])
             if slot["lot_id"]:
-                for p in pool:
-                    if p["id"] == slot["lot_id"]:
-                        take = min(p["qty"], slot["servings"])
-                        p["qty"] -= take
-                        allocations[slot["key"]].append({"ing": None, "source": p["id"], "qty": take})
+                p = by_id.get(slot["lot_id"])
+                if p:
+                    take = min(p["qty"], slot["servings"])
+                    p["qty"] -= take
+                    allocations[slot["key"]].append({"ing": None, "source": p["id"], "qty": take})
                 continue
             recipe = recipes.get(slot["recipe_id"]) if slot["recipe_id"] else None
             if recipe is None:
@@ -514,7 +525,7 @@ class PlanningMixin(RecipeMixin):
                 need = item["qty_per_serving"] * slot["servings"]
                 if need <= 1e-9:
                     continue
-                usable = sorted((p for p in pool if p["ing"] == ing["id"] and p["qty"] > 1e-9 and p["from"] <= day
+                usable = sorted((p for p in by_ing.get(ing["id"], ()) if p["qty"] > 1e-9 and p["from"] <= day
                                  and (p["bb"] is None or p["bb"] >= day)),
                                 key=lambda p: (p["bb"] or dt.date.max, p["id"]))
                 for p in usable:

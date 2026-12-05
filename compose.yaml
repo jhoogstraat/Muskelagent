@@ -4,7 +4,10 @@ services:
     build: .
     restart: unless-stopped
     environment:
-      KITCHEN_TOKEN: ${KITCHEN_TOKEN:?set a long random token}
+      # Single household: set KITCHEN_TOKEN. Multiple households: set KITCHEN_TENANTS="alice=tok1,bob=tok2" (or JSON).
+      KITCHEN_TOKEN: ${KITCHEN_TOKEN:-}
+      KITCHEN_TENANTS: ${KITCHEN_TENANTS:-}
+      KITCHEN_TENANTS_DIR: /data/households
     volumes:
       - kitchen-data:/data
     ports:
