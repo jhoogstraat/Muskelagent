@@ -559,3 +559,248 @@ def test_database_from_the_previous_version_is_upgraded(db, tmp_path):
     check = sqlite3.connect(db)
     assert check.execute("PRAGMA user_version").fetchone()[0] == 2
     assert check.execute("SELECT is_supply FROM ingredient WHERE id = 'ing_old'").fetchone()[0] == 1
+
+
+def test_multitenancy_isolates_households_and_shares_offers(tmp_path):
+    """Multiple households share one server and one offer cache, with strict data and session isolation."""
+    import httpx2 as httpx
+    from mcp import Client
+    from mcp.client.streamable_http import streamable_http_client
+
+    sys.path.insert(0, str(ROOT))
+    from harness import Kitchen as KitchenClient
+    from kitchen.server import build_http_app, parse_tenants
+
+    token_map = parse_tenants("alice=tok-alice,bob=tok-bob")
+    app, manager, _ = build_http_app(
+        tenants_dir=tmp_path / "households",
+        token_to_house=token_map,
+        offers_file=FIXTURE,
+        auto_refresh=False,
+    )
+    assert manager is not None
+
+    async def run_multi():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:8000") as raw:
+            assert (await raw.get("/healthz")).json()["ok"] is True
+            assert (await raw.post("/mcp", content=b"{}")).status_code == 401
+            assert (await raw.post("/wrong/mcp", content=b"{}")).status_code == 401
+
+        # Alice connects via secret URL (ChatGPT/claude.ai connector style)
+        alice_http = httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:8000")
+        # Bob connects via Authorization: Bearer header
+        bob_http = httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://127.0.0.1:8000",
+            headers={"Authorization": "Bearer tok-bob"},
+        )
+        async with alice_http, bob_http:
+            async with Client(streamable_http_client("http://127.0.0.1:8000/tok-alice/mcp", http_client=alice_http)) as ca, \
+                       Client(streamable_http_client("http://127.0.0.1:8000/mcp", http_client=bob_http)) as cb:
+                alice, bob = KitchenClient(ca), KitchenClient(cb)
+
+                await alice.call("manage_household", members=[{"name": "Alice"}],
+                                 restrictions=[{"kind": "diet", "value": "vegan"}], stores=[{"name": "Lidl"}])
+                await alice.call("update_pantry", items=[{"name": "500 g Tofu"}])
+                await alice.call("save_recipe", recipe=PASTA)
+
+                # Bob must not see Alice's profile, pantry, or recipes
+                bob_status = await bob.call("get_kitchen_status")
+                assert bob_status["ask_user"] and "Personen" in bob_status["ask_user"][0]["question"]
+                assert (await bob.call("get_pantry"))["data"]["items"] == []
+                assert (await bob.call("find_recipes"))["data"]["recipes"] == []
+
+                # Bob adds his own data; Alice must not see it
+                await bob.call("manage_household", members=[{"name": "Bob"}], stores=[{"name": "Rewe"}])
+                await bob.call("update_pantry", items=[{"name": "1 kg Hähnchenbrust"}])
+                alice_pantry = {i["name"] for i in (await alice.call("get_pantry"))["data"]["items"]}
+                bob_pantry = {i["name"] for i in (await bob.call("get_pantry"))["data"]["items"]}
+                assert alice_pantry == {"Tofu"}
+                assert bob_pantry == {"Hähnchenbrust"}
+
+                # Both share the same offer cache
+                alice_offers = await alice.call("find_offers", query="Hähnchenbrust")
+                bob_offers = await bob.call("find_offers", query="Hähnchenbrust")
+                assert alice_offers["data"]["total"] > 0
+                assert alice_offers["data"]["total"] == bob_offers["data"]["total"]
+
+            # Cross-tenant session hijack must be rejected with 403
+            init_body = {"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                         "params": {"protocolVersion": "2025-06-18", "capabilities": {},
+                                    "clientInfo": {"name": "e2e", "version": "1"}}}
+            init_resp = await alice_http.post("/tok-alice/mcp", json=init_body,
+                                              headers={"Accept": "application/json, text/event-stream"})
+            alice_sid = init_resp.headers.get("mcp-session-id")
+            assert alice_sid
+            hijack = await bob_http.post("/mcp", json={"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+                                         headers={"mcp-session-id": alice_sid, "Accept": "application/json, text/event-stream"})
+            assert hijack.status_code == 403
+
+    # Enter the inner Starlette app lifespan so MCP's StreamableHTTP session manager is running.
+    inner_app = app.__closure__[0].cell_contents if app.__closure__ else app
+
+    async def run_with_lifespan():
+        async with inner_app.router.lifespan_context(inner_app):
+            await run_multi()
+
+    import os
+    old_today = os.environ.get("KITCHEN_TODAY")
+    os.environ["KITCHEN_TODAY"] = MONDAY
+    try:
+        run(run_with_lifespan())
+    finally:
+        if old_today is None:
+            os.environ.pop("KITCHEN_TODAY", None)
+        else:
+            os.environ["KITCHEN_TODAY"] = old_today
+        manager.close()
+
+    assert (tmp_path / "households" / "offers.sqlite3").exists()
+    assert (tmp_path / "households" / "alice.sqlite3").exists()
+    assert (tmp_path / "households" / "bob.sqlite3").exists()
+
+
+def test_extractor_skips_empty_cards_and_supports_gzip_and_304(monkeypatch):
+    """MuskelMarkt extractor drops empty cards, decompresses gzip, and handles HTTP 304 (0 bytes)."""
+    import gzip
+    import io
+    import urllib.error
+    sys.path.insert(0, str(ROOT))
+    import muskelmarkt_extractor as ext
+
+    sample_html = (
+        '<article class="offer-card"></article>'
+        '<article class="offer-card" data-id="1" data-store="Lidl" data-name="Skyr 500g" '
+        'data-price="1.49" data-protein="11.0" data-kcal="62">2,98 €/kg 36,9 g Prot./€</article>'
+    )
+    export = ext.extract_export(sample_html)
+    assert export["offer_count"] == 1
+    assert export["offers"][0]["name"] == "Skyr 500g"
+
+    # Verify gzip decompression + ETag capture
+    gz_bytes = gzip.compress(sample_html.encode("utf-8"))
+
+    class FakeResp(io.BytesIO):
+        def __init__(self, data, headers):
+            super().__init__(data)
+            self.headers = headers
+        def __enter__(self): return self
+        def __exit__(self, *a): pass
+
+    class FakeHeaders(dict):
+        def get_content_charset(self): return "utf-8"
+
+    seen_headers = {}
+
+    def fake_urlopen(req, timeout=30):
+        seen_headers.update(dict(req.header_items()))
+        if req.get_header("If-none-match") == '"v1"':
+            raise urllib.error.HTTPError(req.full_url, 304, "Not Modified", FakeHeaders({"ETag": '"v1"'}), None)
+        return FakeResp(gz_bytes, FakeHeaders({"Content-Encoding": "gzip", "ETag": '"v1"'}))
+
+    monkeypatch.setattr(ext, "urlopen", fake_urlopen)
+    first = ext.download_conditional(ext.DEFAULT_URL)
+    assert "gzip" in seen_headers.get("Accept-encoding", "")
+    assert first.bytes_transferred == len(gz_bytes) < len(sample_html.encode("utf-8"))
+    assert first.etag == '"v1"' and not first.not_modified
+    assert ext.extract_export(first.html)["offer_count"] == 1
+
+    second = ext.download_conditional(ext.DEFAULT_URL, etag=first.etag)
+    assert second.not_modified and second.html is None and second.bytes_transferred == 0
+
+
+def test_storage_pruning_clears_expired_results_while_keeping_undo(tmp_path):
+    """Expired event.result blobs are pruned to save space without breaking undo_last_action."""
+    import time
+    sys.path.insert(0, str(ROOT))
+    from kitchen.db import prune_history
+    from kitchen.status import Kitchen
+
+    k = Kitchen(tmp_path / "kitchen.sqlite3", offers_file=FIXTURE, auto_refresh=False)
+    try:
+        k.update_pantry([{"name": "6 Eier"}])
+        # Backdate event timestamp past DEDUP_SECONDS
+        k.conn.execute("UPDATE event SET occurred_ts = ?", (time.time() - 600,))
+        prune_history(k.conn, dedup_cutoff=time.time() - 120)
+        assert k.conn.execute("SELECT result FROM event").fetchone()[0] is None
+        undone = k.undo_last_action()
+        assert "Rückgängig" in undone["summary"]
+        assert k.get_pantry()["data"]["items"] == []
+    finally:
+        k.close()
+
+
+def test_concurrency_lru_eviction_and_cache_immutability(tmp_path, monkeypatch):
+    """Verify immutable Catalog cache, TenantManager LRU eviction, and concurrent multi-tenant + offer refresh."""
+    import concurrent.futures
+    import os
+    sys.path.insert(0, str(ROOT))
+    import muskelmarkt_extractor as ext
+    from kitchen.server import TenantManager
+
+    old_today = os.environ.get("KITCHEN_TODAY")
+    os.environ["KITCHEN_TODAY"] = MONDAY
+    try:
+        tdir = tmp_path / "households"
+        # 1. Verify LRU eviction with max_open_tenants=2 and data persistence across reopen
+        mgr_lru = TenantManager(tenants_dir=tdir, token_to_house={"t1": "h1", "t2": "h2", "t3": "h3"},
+                                offers_file=FIXTURE, auto_refresh=False, max_open_tenants=2)
+        try:
+            k1 = mgr_lru.get("h1")
+            k1.update_pantry([{"name": "4 Eier"}])
+            # Catalog cache must be immutable
+            egg_id = k1.catalog.candidates("Ei")[0]
+            with pytest.raises(TypeError):
+                k1.catalog.get(egg_id)["name"] = "corrupted"  # type: ignore[index]
+            mgr_lru.get("h2")
+            mgr_lru.get("h3")  # evicts h1
+            assert set(mgr_lru._kitchens) == {"h2", "h3"}
+            reopened = mgr_lru.get("h1")
+            assert reopened.get_pantry(query="Ei")["data"]["items"][0]["qty"] == "4 Stück"
+        finally:
+            mgr_lru.close()
+
+        # 2. Concurrent multi-tenant operations alongside OfferStore._refresh (and hash-match skip)
+        sample_html = (
+            '<article class="offer-card" data-id="99" data-store="Lidl" data-name="Skyr 500g" '
+            'data-price="1.29" data-protein="11.0" data-kcal="62" '
+            'data-offer-start="2026-07-26T00:00:00Z" data-offer-end="2026-08-02T00:00:00Z">2,58 €/kg</article>'
+        )
+        monkeypatch.setattr(ext, "download_conditional",
+                            lambda url, etag=None, last_modified=None, timeout=30: ext.FetchResult(
+                                html=sample_html, etag='"v2"', bytes_transferred=len(sample_html)))
+
+        mgr = TenantManager(tenants_dir=tmp_path / "conc", token_to_house={f"t{i}": f"house{i}" for i in range(4)},
+                            offers_file=FIXTURE, auto_refresh=False)
+        try:
+            def worker(idx: int) -> str:
+                k = mgr.get(f"house{idx}")
+                k.manage_household({"members": [{"name": f"User{idx}"}], "stores": [{"name": "Lidl"}]})
+                k.update_pantry([{"name": f"{idx + 1} Eier"}])
+                k.save_recipe(PASTA)
+                draft = k.plan_meals({"days": 3, "meals": [{"recipe": "Pasta mit Tomatensoße"}]})
+                k.confirm_plan(draft["data"]["proposal_id"])
+                k.find_offers(query="Skyr")
+                k.get_kitchen_status()
+                return k.get_pantry(query="Ei")["data"]["items"][0]["qty"]
+
+            def refresher() -> None:
+                mgr.offer_store._refresh(None, None)
+                mgr.offer_store._refresh(None, None)  # second call hits content-hash skip
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=5) as ex:
+                futs = [ex.submit(worker, i) for i in range(4)]
+                rfut = ex.submit(refresher)
+                results = [f.result() for f in futs]
+                rfut.result()
+
+            assert results == ["1 Stück", "2 Stück", "3 Stück", "4 Stück"]
+            assert mgr.offer_store.last_error is None
+            assert mgr.get("house0").find_offers(query="Skyr")["data"]["total"] >= 1
+        finally:
+            mgr.close()
+    finally:
+        if old_today is None:
+            os.environ.pop("KITCHEN_TODAY", None)
+        else:
+            os.environ["KITCHEN_TODAY"] = old_today

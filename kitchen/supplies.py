@@ -12,14 +12,13 @@ import datetime as dt
 from typing import Any
 
 from .catalog import norm
-from .core import KitchenBase
 from .db import utc_now
 from .units import fmt_packs, fmt_qty
 
 LEVEL_LABEL = {"ok": "da", "low": "knapp", "empty": "leer"}
 
 
-class SupplyMixin(KitchenBase):
+class SupplyMixin:
     def qty_label(self, qty: float, ing: dict[str, Any]) -> str:
         return fmt_packs(qty) if ing.get("is_supply") else fmt_qty(qty, ing["base_unit"])
 

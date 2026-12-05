@@ -7,8 +7,7 @@ from typing import Any
 
 from .catalog import STORAGE_WORDS, norm
 from .core import action, envelope
-from .db import KitchenError, new_id, utc_now
-from .supplies import SupplyMixin
+from .db import KitchenError, jdumps, new_id, utc_now
 from .units import fmt_qty, parse_item, to_base
 
 LOCATIONS = STORAGE_WORDS
@@ -17,7 +16,7 @@ STAPLE_LEVELS = {"voll": "full", "full": "full", "da": "full", "genug": "full", 
                  "knapp": "low", "leer": "empty", "empty": "empty", "alle": "empty", "aus": "empty"}
 
 
-class PantryMixin(SupplyMixin):
+class PantryMixin:
     def location(self, value: str | None, ing: dict[str, Any] | None = None) -> str:
         if not value:
             return (ing or {}).get("storage") or "pantry"
@@ -211,7 +210,8 @@ class PantryMixin(SupplyMixin):
                     else:
                         if not ing["is_staple"]:
                             self.conn.execute("UPDATE ingredient SET is_staple = 1, updated_at = ? WHERE id = ?", (utc_now(), ing["id"]))
-                            ing["is_staple"] = 1
+                            self.catalog.invalidate()
+                            ing = self.catalog.get(ing["id"])
                         self.add_lot(ing, 0, location=loc)
                         if level != "full":
                             self.conn.execute("UPDATE lot SET staple_level = ? WHERE ingredient_id = ? AND staple_level IS NOT NULL", (level, ing["id"]))
@@ -356,4 +356,4 @@ class PantryMixin(SupplyMixin):
     def _log_waste(self, ing: dict[str, Any], qty: float) -> None:
         self.conn.execute(
             "INSERT INTO cook_log (id, label, cooked_on, consumed, created_at) VALUES (?, 'waste', ?, ?, ?)",
-            (new_id("ckl"), self.today().isoformat(), __import__("json").dumps([{"ingredient_id": ing["id"], "qty": qty}]), utc_now()))
+            (new_id("ckl"), self.today().isoformat(), jdumps([{"ingredient_id": ing["id"], "qty": qty}]), utc_now()))

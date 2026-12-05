@@ -11,11 +11,10 @@ from .catalog import norm
 from .core import action, envelope
 from .db import KitchenError, jloads, new_id, utc_now
 from .optimizer import ANY
-from .planning import PlanningMixin
 from .units import eur, fmt_packs, fmt_qty, parse_item, to_base
 
 
-class ShoppingMixin(PlanningMixin):
+class ShoppingMixin:
     def _open_trips(self, store: str | None = None, day: dt.date | None = None) -> list[dict[str, Any]]:
         rows = [dict(r) for r in self.conn.execute("SELECT * FROM shopping_trip WHERE status = 'planned' ORDER BY planned_on, store_name")]
         if store:
@@ -71,13 +70,14 @@ class ShoppingMixin(PlanningMixin):
             trips = self._open_trips(store, day)
             result = []
             for trip in trips:
-                items = [self._item_line(i) for i in self._items(trip["id"])]
+                raw_items = self._items(trip["id"])
+                items = [self._item_line(i) for i in raw_items]
                 if not items:
                     continue
                 sections: dict[str, list] = defaultdict(list)
                 for line in sorted(items, key=lambda l: (l["check_at_home"], l["name"])):
                     sections["Zu Hause prüfen" if line["check_at_home"] else line["section"]].append(line)
-                total = sum(i["est_price_cents"] or 0 for i in self._items(trip["id"]) if not i["check_at_home"])
+                total = sum(i["est_price_cents"] or 0 for i in raw_items if not i["check_at_home"])
                 result.append({"date": trip["planned_on"], "day": self.day_label(trip["planned_on"]),
                                "store": trip["store_name"] or "Supermarkt deiner Wahl", "estimated_total": eur(total),
                                "sections": dict(sorted(sections.items(), key=lambda kv: (kv[0] == "Zu Hause prüfen", kv[0])))})
@@ -175,7 +175,6 @@ class ShoppingMixin(PlanningMixin):
                         raise
                     not_listed.append(name)
             explicit: dict[str, dict[str, Any]] = {}
-            extras: list[tuple[dict[str, Any], dict[str, Any]]] = []
             for raw in args.get("bought") or []:
                 raw = {"name": raw} if isinstance(raw, str) else dict(raw)
                 amount = parse_item(raw["name"], raw.get("qty"), raw.get("unit"))

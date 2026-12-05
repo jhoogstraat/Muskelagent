@@ -1,13 +1,18 @@
-"""MCP facade: intent tools with guiding descriptions, over stdio or Streamable HTTP."""
+"""MCP facade: intent tools with guiding descriptions, over stdio or multi-tenant Streamable HTTP."""
 
 from __future__ import annotations
 
 import argparse
+from collections import OrderedDict
+import contextvars
 import functools
+import hmac
 import json
 import logging
 import os
+import re
 import sys
+import threading
 from pathlib import Path
 from typing import Annotated, Any, Callable, Literal
 
@@ -18,11 +23,95 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 
 from .db import KitchenError
+from .offers import OfferStore
 from .status import GUIDE, Kitchen
 
 DEFAULT_DB = Path.home() / ".local" / "share" / "muskelagent" / "kitchen.sqlite3"
 API_VERSION = "2.0"
 log = logging.getLogger("kitchen")
+_TENANT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+_active_kitchen: contextvars.ContextVar[Kitchen | None] = contextvars.ContextVar("active_kitchen", default=None)
+
+
+# --- multi-tenancy --------------------------------------------------------------------------
+def parse_tenants(raw: str) -> dict[str, str]:
+    """Parse tenant map into {token: household_id} from JSON '{"house":"token"}' or 'house=token,house2=token2'."""
+    text = raw.strip()
+    if not text:
+        return {}
+    if text.startswith("{"):
+        pairs = json.loads(text)
+        if not isinstance(pairs, dict):
+            raise ValueError("KITCHEN_TENANTS JSON must be an object mapping household -> token")
+        items = list(pairs.items())
+    else:
+        items = []
+        for entry in re.split(r"[,\n]+", text):
+            entry = entry.strip()
+            if not entry or entry.startswith("#"):
+                continue
+            if "=" not in entry:
+                raise ValueError(f"Invalid tenant entry {entry!r}; expected household=token")
+            house, token = entry.split("=", 1)
+            items.append((house.strip(), token.strip()))
+    token_to_house: dict[str, str] = {}
+    for house, token in items:
+        if not _TENANT_RE.match(house):
+            raise ValueError(f"Invalid household id {house!r} (use letters, digits, -, _)")
+        if not token or "/" in token:
+            raise ValueError(f"Invalid token for household {house!r}")
+        if token in token_to_house:
+            raise ValueError(f"Duplicate token assigned to {house!r} and {token_to_house[token]!r}")
+        token_to_house[token] = house
+    return token_to_house
+
+
+class TenantManager:
+    """Manages isolated per-household Kitchen instances backed by one shared OfferStore."""
+
+    def __init__(self, *, tenants_dir: Path, token_to_house: dict[str, str], default_db: Path | None = None,
+                 offers_db: Path | None = None, offers_file: Path | None = None, auto_refresh: bool = True,
+                 max_open_tenants: int = 64) -> None:
+        self.tenants_dir = tenants_dir
+        self.token_to_house = dict(token_to_house)
+        self.default_db = default_db
+        self.max_open_tenants = max(1, max_open_tenants)
+        self._lock = threading.RLock()
+        self._kitchens: OrderedDict[str, Kitchen] = OrderedDict()
+        self.offer_store = OfferStore(offers_db or (tenants_dir / "offers.sqlite3"),
+                                      offers_file=offers_file, auto_refresh=auto_refresh)
+
+    def resolve_token(self, candidate: str) -> str | None:
+        for token, house in self.token_to_house.items():
+            if hmac.compare_digest(candidate, token):
+                return house
+        return None
+
+    def get(self, house: str) -> Kitchen:
+        with self._lock:
+            k = self._kitchens.get(house)
+            if k is not None:
+                self._kitchens.move_to_end(house)
+                return k
+            if house == "default" and self.default_db is not None:
+                db_path = self.default_db
+            else:
+                if not _TENANT_RE.match(house):
+                    raise ValueError(f"Invalid household id {house!r}")
+                db_path = self.tenants_dir / f"{house}.sqlite3"
+            k = Kitchen(db_path, offer_store=self.offer_store)
+            self._kitchens[house] = k
+            while len(self._kitchens) > self.max_open_tenants:
+                _, evicted = self._kitchens.popitem(last=False)
+                evicted.close()
+            return k
+
+    def close(self) -> None:
+        with self._lock:
+            for k in self._kitchens.values():
+                k.close()
+            self._kitchens.clear()
+            self.offer_store.close()
 
 
 # --- input models ---------------------------------------------------------------------------
@@ -118,18 +207,25 @@ INSTRUCTIONS = f"""Kitchen Agent: plant Mahlzeiten, Einkäufe und Vorrat eines H
 {GUIDE}"""
 
 
-def build_server(kitchen: Kitchen) -> MCPServer:
+def build_server(default_kitchen: Kitchen | None = None) -> MCPServer:
     mcp = MCPServer(name="kitchen-agent", title="Kitchen Agent", version=API_VERSION, instructions=INSTRUCTIONS)
     read = ToolAnnotations(read_only_hint=True, destructive_hint=False, idempotent_hint=True, open_world_hint=False)
     write = ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent_hint=True, open_world_hint=False)
+
+    def current() -> Kitchen:
+        k = _active_kitchen.get() or default_kitchen
+        if k is None:
+            raise KitchenError("unauthorized", "Kein Haushalt ausgewählt.")
+        return k
 
     def guarded(fn: Callable[..., dict[str, Any]]) -> Callable[..., dict[str, Any]]:
         @functools.wraps(fn)
         def wrapper(*args: Any, **kwargs: Any) -> dict[str, Any]:
             try:
+                k = current()
                 result = fn(*args, **kwargs)
-                today = kitchen.today()
-                result["today"] = f"{today.isoformat()} ({kitchen.day_label(today).split('(')[-1].rstrip(')')})"
+                today = k.today()
+                result["today"] = f"{today.isoformat()} ({k.day_label(today).split('(')[-1].rstrip(')')})"
                 return result
             except KitchenError as err:
                 payload = {"error": {"code": err.code, "message": err.message, "details": err.details},
@@ -137,7 +233,7 @@ def build_server(kitchen: Kitchen) -> MCPServer:
                 raise ToolError(json.dumps(payload, ensure_ascii=False, default=str)) from err
             except ToolError:
                 raise
-            except Exception as err:  # Unexpected: keep the server alive and tell the agent what happened.
+            except Exception as err:
                 log.exception("tool %s failed", fn.__name__)
                 raise ToolError(json.dumps({"error": {"code": "internal_error", "message": f"{type(err).__name__}: {err}"}},
                                            ensure_ascii=False)) from err
@@ -149,7 +245,7 @@ def build_server(kitchen: Kitchen) -> MCPServer:
         """Überblick: was heute und demnächst ansteht. Rufe dies zu Beginn JEDES Gesprächs über Essen, Einkauf oder Vorrat auf.
         Liefert nächste Mahlzeiten, offene Einkäufe, bald Ablaufendes, Reste, Rückfragen (ask_user) und einen Kurzleitfaden.
         Folge danach next_actions. Nicht für Details zum Vorrat (get_pantry) oder zur Einkaufsliste (get_shopping_list)."""
-        return kitchen.get_kitchen_status()
+        return current().get_kitchen_status()
 
     @mcp.tool(annotations=write)
     @guarded
@@ -169,9 +265,9 @@ def build_server(kitchen: Kitchen) -> MCPServer:
         beachtet Allergien und Budget und rechnet alle Mengen und Preise. Fehlen gespeicherte Rezepte, schlage selbst
         Gerichte vor und übergib sie in meals mit Zutaten. Zeige den Vorschlag (Gerichte je Tag, Einkauf je Laden, Summe)
         und rufe confirm_plan ERST nach Zustimmung auf. Für Änderungen: revise_plan."""
-        return kitchen.plan_meals({"days": days, "start": start, "meal_types": meal_types, "meals": _dump(meals),
-                                   "budget_eur": budget_eur, "max_stores": max_stores, "stores": stores,
-                                   "shopping_days": shopping_days, "servings": servings})
+        return current().plan_meals({"days": days, "start": start, "meal_types": meal_types, "meals": _dump(meals),
+                                     "budget_eur": budget_eur, "max_stores": max_stores, "stores": stores,
+                                     "shopping_days": shopping_days, "servings": servings})
 
     @mcp.tool(annotations=write)
     @guarded
@@ -192,17 +288,17 @@ def build_server(kitchen: Kitchen) -> MCPServer:
         'Reste am Donnerstag', 'billiger'. Rechnet Bedarf, Einkauf und Kosten neu und liefert eine neue proposal_id.
         Andere Tage bleiben unverändert. Danach Ergebnis zeigen und nach Zustimmung confirm_plan aufrufen
         (auch bei bereits bestätigten Plänen, damit Einkaufsliste und Reservierungen angepasst werden)."""
-        return kitchen.revise_plan({"proposal_id": proposal_id, "replace_meals": _dump(replace_meals), "meals": _dump(meals),
-                                    "days": days, "start": start, "meal_types": meal_types, "budget_eur": budget_eur,
-                                    "max_stores": max_stores, "stores": stores, "shopping_days": shopping_days, "servings": servings})
+        return current().revise_plan({"proposal_id": proposal_id, "replace_meals": _dump(replace_meals), "meals": _dump(meals),
+                                      "days": days, "start": start, "meal_types": meal_types, "budget_eur": budget_eur,
+                                      "max_stores": max_stores, "stores": stores, "shopping_days": shopping_days, "servings": servings})
 
-    @mcp.tool(annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent_hint=True, open_world_hint=False))
+    @mcp.tool(annotations=write)
     @guarded
     def confirm_plan(proposal_id: Annotated[str, Field(description="proposal_id des Vorschlags, dem der Nutzer zugestimmt hat")]) -> dict[str, Any]:
         """Bestätigt einen Planvorschlag, nachdem der Nutzer zugestimmt hat ('passt', 'ja, so machen'). Legt Mahlzeiten,
         Einkaufsliste und Reservierungen im Vorrat an. Prüft Allergien und Regeln und lehnt Verstöße ab.
         Nicht ohne Zustimmung des Nutzers aufrufen. Danach: get_shopping_list bei Bedarf."""
-        return kitchen.confirm_plan(proposal_id)
+        return current().confirm_plan(proposal_id)
 
     @mcp.tool(annotations=read)
     @guarded
@@ -212,7 +308,7 @@ def build_server(kitchen: Kitchen) -> MCPServer:
     ) -> dict[str, Any]:
         """Zeigt die Einkaufsliste je Laden, nach Abschnitten sortiert, mit Packungen, Preisen und Angeboten.
         Nutze dies bei 'Was muss ich kaufen?', 'Was hole ich bei Lidl?'. Zum Ändern: update_shopping_list."""
-        return kitchen.get_shopping_list(store, date)
+        return current().get_shopping_list(store, date)
 
     @mcp.tool(annotations=write)
     @guarded
@@ -225,7 +321,7 @@ def build_server(kitchen: Kitchen) -> MCPServer:
         """Setzt Dinge auf die Einkaufsliste oder streicht sie: 'Setz Milch auf die Liste', 'Klopapier mit drauf',
         'Brot brauche ich nicht'. Der Server sucht Angebote und Packungsgrößen und ergänzt bald nötige Haushaltsartikel
         selbst. Streichen eines solchen Artikels heißt 'noch genug da'. Nicht für geplante Gerichte (plan_meals)."""
-        return kitchen.update_shopping_list(_dump(add), remove, store, date)
+        return current().update_shopping_list(_dump(add), remove, store, date)
 
     @mcp.tool(annotations=write)
     @guarded
@@ -242,8 +338,8 @@ def build_server(kitchen: Kitchen) -> MCPServer:
         (mit geschätztem MHD), speichert Preise.
         Fehlt etwas für geplante Gerichte, kommt eine Rückfrage (Ersatz, tauschen, ohne). Nicht für Dinge, die schon
         zu Hause waren (update_pantry)."""
-        return kitchen.record_purchase({"rest_of_list_bought": rest_of_list_bought, "missing": missing, "bought": _dump(bought),
-                                        "store": store, "date": date, "total_eur": total_eur})
+        return current().record_purchase({"rest_of_list_bought": rest_of_list_bought, "missing": missing, "bought": _dump(bought),
+                                          "store": store, "date": date, "total_eur": total_eur})
 
     @mcp.tool(annotations=write)
     @guarded
@@ -262,9 +358,9 @@ def build_server(kitchen: Kitchen) -> MCPServer:
         Essen gekocht', 'Reste gegessen'. Direkt aufrufen, ohne Rückfrage: ohne recipe nimmt der Server die geplante
         Mahlzeit des Tages (date wörtlich, z. B. 'gestern'). Zieht Zutaten vom Vorrat ab (reservierte zuerst) und legt
         übrige Portionen als Reste an, die der Planer später einplant. Nicht für ausgelassene Mahlzeiten (skip_meal)."""
-        return kitchen.record_cooking({"recipe": recipe, "date": date, "meal_type": meal_type, "servings_cooked": servings_cooked,
-                                       "servings_eaten": servings_eaten, "leftover_servings": leftover_servings, "rating": rating,
-                                       "comment": comment, "ingredients": _dump(ingredients)})
+        return current().record_cooking({"recipe": recipe, "date": date, "meal_type": meal_type, "servings_cooked": servings_cooked,
+                                         "servings_eaten": servings_eaten, "leftover_servings": leftover_servings, "rating": rating,
+                                         "comment": comment, "ingredients": _dump(ingredients)})
 
     @mcp.tool(annotations=write)
     @guarded
@@ -278,8 +374,8 @@ def build_server(kitchen: Kitchen) -> MCPServer:
     ) -> dict[str, Any]:
         """Lässt eine geplante Mahlzeit aus oder verschiebt sie: 'Samstag essen wir auswärts', 'Curry lieber morgen'.
         Gibt reservierte Zutaten frei, nimmt nicht mehr Benötigtes von der Einkaufsliste und schlägt Verwertung vor."""
-        return kitchen.skip_meal({"date": date, "meal_type": meal_type, "recipe": recipe, "move_to": move_to,
-                                  "move_to_meal_type": move_to_meal_type, "reason": reason})
+        return current().skip_meal({"date": date, "meal_type": meal_type, "recipe": recipe, "move_to": move_to,
+                                    "move_to_meal_type": move_to_meal_type, "reason": reason})
 
     @mcp.tool(annotations=read)
     @guarded
@@ -291,7 +387,7 @@ def build_server(kitchen: Kitchen) -> MCPServer:
         """Zeigt den Vorrat, bald Ablaufendes zuerst, mit Lagerort, Reservierungen für geplante Gerichte und Resten,
         dazu Haushaltsartikel mit geschätzter Reichweite. Nutze dies bei 'Was haben wir noch?', 'Was läuft bald ab?',
         'Haben wir Eier?', 'Wie lange reicht das Klopapier?'."""
-        return kitchen.get_pantry(query, location, expiring_within_days)
+        return current().get_pantry(query, location, expiring_within_days)
 
     @mcp.tool(annotations=write)
     @guarded
@@ -303,7 +399,7 @@ def build_server(kitchen: Kitchen) -> MCPServer:
         'Milch ist schlecht' (discard), 'Hähnchen eingefroren' (move nach Tiefkühler), 'Salz ist fast leer' oder
         'Spülmittel ist alle' (level; kommt dann von selbst auf die Liste), 'Eine Packung Klopapier hält bei uns 3 Wochen'
         (lasts_days). Einkäufe mit record_purchase, Gekochtes mit record_cooking buchen."""
-        return kitchen.update_pantry(_dump(items), stocktake_location)
+        return current().update_pantry(_dump(items), stocktake_location)
 
     @mcp.tool(annotations=read)
     @guarded
@@ -316,7 +412,7 @@ def build_server(kitchen: Kitchen) -> MCPServer:
         """Sucht gespeicherte Rezepte, passend zu Vorrat, bald Ablaufendem, Angeboten und Haushaltsregeln:
         'Was mache ich mit Zucchini?', 'Was Schnelles für heute?'. Findet sich nichts, liefert es Hinweise (Ablaufendes,
         Regeln), damit du selbst Gerichte vorschlagen kannst. Gefällt dem Nutzer ein Vorschlag: save_recipe oder plan_meals."""
-        return kitchen.find_recipes(query, ingredients, use_expiring, max_minutes)
+        return current().find_recipes(query, ingredients, use_expiring, max_minutes)
 
     @mcp.tool(annotations=write)
     @guarded
@@ -324,7 +420,7 @@ def build_server(kitchen: Kitchen) -> MCPServer:
         """Speichert ein Rezept dauerhaft: 'Speicher dir das Rezept', oder ein Gericht, das dem Nutzer gefallen hat.
         Zutaten mit Mengen für `servings` Portionen angeben; der Server ordnet Zutaten zu, rechnet in Grundeinheiten
         um und fragt bei Mehrdeutigem nach (z. B. Sahne → Schlagsahne oder Kochsahne). Gleicher Name ersetzt das Rezept."""
-        return kitchen.save_recipe(_dump(recipe))
+        return current().save_recipe(_dump(recipe))
 
     @mcp.tool(annotations=write)
     @guarded
@@ -342,7 +438,7 @@ def build_server(kitchen: Kitchen) -> MCPServer:
         """Haushaltsprofil lesen oder ändern: 'Ich vertrage keine Laktose', 'Wir sind zu zweit', 'kein Aldi mehr',
         'Ich will 150 g Protein am Tag', 'Ich mag keine Pilze', 'Budget 70 € pro Woche'. Ohne Argumente: Profil anzeigen.
         Allergien und Ausschlüsse prüft der Server bei jedem Plan."""
-        return kitchen.manage_household({k: v for k, v in {
+        return current().manage_household({k: v for k, v in {
             "members": _dump(members), "restrictions": _dump(restrictions), "nutrition_targets": _dump(nutrition_targets),
             "stores": _dump(stores), "preferences": _dump(preferences), "weekly_budget_eur": weekly_budget_eur,
             "max_stores_per_trip": max_stores_per_trip, "default_meal_types": default_meal_types,
@@ -361,7 +457,7 @@ def build_server(kitchen: Kitchen) -> MCPServer:
     ) -> dict[str, Any]:
         """Durchsucht aktuelle Supermarkt-Angebote (Muskelmarkt, täglich aktualisiert): 'Was ist diese Woche günstig?',
         'Proteinreiche Angebote bei Lidl'. Beim Planen fließen Angebote automatisch ein – dafür nicht nötig."""
-        return kitchen.find_offers(query, stores, min_protein_g_per_100g, max_price_eur, for_shopping_list, sort_by, limit)
+        return current().find_offers(query, stores, min_protein_g_per_100g, max_price_eur, for_shopping_list, sort_by, limit)
 
     @mcp.tool(annotations=read)
     @guarded
@@ -372,7 +468,7 @@ def build_server(kitchen: Kitchen) -> MCPServer:
     ) -> dict[str, Any]:
         """Auswertungen: 'Was habe ich diesen Monat ausgegeben?', 'Was koche ich am häufigsten?', 'Wie viel werfe ich weg?',
         'Wo ist Skyr am günstigsten?'."""
-        return kitchen.get_insights(topic, days, ingredient)
+        return current().get_insights(topic, days, ingredient)
 
     @mcp.tool(annotations=ToolAnnotations(read_only_hint=False, destructive_hint=True, idempotent_hint=False, open_world_hint=False))
     @guarded
@@ -380,7 +476,7 @@ def build_server(kitchen: Kitchen) -> MCPServer:
         """Macht die letzte gespeicherte Änderung rückgängig: 'Mach das rückgängig', 'Das war falsch'. Wirkt auf das
         jeweils letzte Kommando, mehrfach aufrufbar; das Ergebnis nennt, was zurückgenommen wurde. Wurde die gemeinte
         Änderung gar nicht gespeichert, nicht aufrufen, sondern das kurz sagen."""
-        return kitchen.undo_last_action()
+        return current().undo_last_action()
 
     @mcp.prompt(name="woche_planen", title="Woche planen")
     def woche_planen() -> str:
@@ -402,57 +498,168 @@ def build_server(kitchen: Kitchen) -> MCPServer:
     return mcp
 
 
+def build_http_app(
+    *,
+    host: str = "127.0.0.1",
+    db_path: Path = DEFAULT_DB,
+    tenants_dir: Path | None = None,
+    token_to_house: dict[str, str] | None = None,
+    offers_file: Path | None = None,
+    auto_refresh: bool = True,
+) -> tuple[Any, TenantManager | None, Kitchen | None]:
+    """Build the Streamable HTTP ASGI app (single-tenant or multi-tenant)."""
+    if token_to_house:
+        single_default = set(token_to_house.values()) == {"default"} and tenants_dir is None
+        tdir = tenants_dir or (db_path.parent / "households")
+        manager = TenantManager(
+            tenants_dir=tdir,
+            token_to_house=token_to_house,
+            default_db=db_path if "default" in token_to_house.values() else None,
+            offers_db=db_path if single_default else None,
+            offers_file=offers_file,
+            auto_refresh=auto_refresh,
+        )
+        server = build_server(None)
+        app = _tenant_gate(server.streamable_http_app(host=host), manager)
+        return app, manager, None
+    kitchen = Kitchen(db_path, offers_file=offers_file, auto_refresh=auto_refresh)
+    server = build_server(kitchen)
+    return server.streamable_http_app(host=host), None, kitchen
+
+
+def _tenant_gate(app: Any, manager: TenantManager) -> Any:
+    """Multi-tenant secret gate for HTTP mode; /healthz stays open for uptime checks.
+
+    Each household has its own secret token, accepted either as `Authorization: Bearer <token>`
+    or as a URL path prefix `https://host/<token>/mcp` (for ChatGPT/claude.ai connectors).
+    MCP session IDs are bound to the tenant that created them.
+    """
+    session_owner: dict[str, str] = {}
+    session_lock = threading.Lock()
+
+    async def reject(send, status: int, code: str) -> None:  # type: ignore[no-untyped-def]
+        body = json.dumps({"error": code}).encode()
+        await send({"type": "http.response.start", "status": status, "headers": [(b"content-type", b"application/json")]})
+        await send({"type": "http.response.body", "body": body})
+
+    async def gated(scope, receive, send):  # type: ignore[no-untyped-def]
+        if scope["type"] != "http" or scope.get("path") == "/healthz":
+            await app(scope, receive, send)
+            return
+
+        path = scope.get("path") or ""
+        headers = {k.lower(): v for k, v in (scope.get("headers") or [])}
+        house: str | None = None
+
+        # 1. Secret URL prefix: /<token>/mcp
+        segments = path.split("/", 2)
+        if len(segments) >= 2 and segments[1]:
+            house = manager.resolve_token(segments[1])
+            if house is not None:
+                inner = "/" + segments[2] if len(segments) == 3 else "/"
+                scope = dict(scope, path=inner, raw_path=inner.encode())
+
+        # 2. Authorization: Bearer <token>
+        if house is None:
+            auth = headers.get(b"authorization", b"").decode("latin1")
+            if auth.startswith("Bearer "):
+                house = manager.resolve_token(auth[7:].strip())
+
+        if house is None:
+            await reject(send, 401, "unauthorized")
+            return
+
+        # 3. Verify MCP session belongs to this tenant (and clean up on DELETE)
+        req_sid = headers.get(b"mcp-session-id", b"").decode("latin1").strip()
+        if req_sid:
+            with session_lock:
+                owner = session_owner.get(req_sid)
+                if owner is not None and owner != house:
+                    await reject(send, 403, "forbidden")
+                    return
+                if scope.get("method") == "DELETE":
+                    session_owner.pop(req_sid, None)
+
+        async def tracked_send(message):  # type: ignore[no-untyped-def]
+            if message["type"] == "http.response.start":
+                for k, v in message.get("headers") or ():
+                    if k.lower() == b"mcp-session-id":
+                        sid = v.decode("latin1").strip()
+                        if sid:
+                            with session_lock:
+                                if len(session_owner) >= 10000:
+                                    session_owner.pop(next(iter(session_owner)))
+                                session_owner[sid] = house
+            await send(message)
+
+        token_ctx = _active_kitchen.set(manager.get(house))
+        try:
+            await app(scope, receive, tracked_send)
+        finally:
+            _active_kitchen.reset(token_ctx)
+
+    return gated
+
+
+def _load_token_map(args: argparse.Namespace) -> dict[str, str]:
+    raw_tenants = args.tenants or os.environ.get("KITCHEN_TENANTS", "")
+    if os.environ.get("KITCHEN_TENANTS_FILE"):
+        raw_tenants = Path(os.environ["KITCHEN_TENANTS_FILE"]).read_text(encoding="utf-8")
+    token_map = parse_tenants(raw_tenants) if raw_tenants.strip() else {}
+    single_token = os.environ.get("KITCHEN_TOKEN")
+    if os.environ.get("KITCHEN_TOKEN_FILE"):
+        single_token = Path(os.environ["KITCHEN_TOKEN_FILE"]).read_text(encoding="utf-8").strip()
+    if single_token:
+        if single_token in token_map:
+            raise ValueError("KITCHEN_TOKEN duplicates a token in KITCHEN_TENANTS")
+        token_map[single_token] = "default"
+    return token_map
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Kitchen Agent MCP server")
     parser.add_argument("--transport", choices=["stdio", "http"], default=os.environ.get("KITCHEN_TRANSPORT", "stdio"))
     parser.add_argument("--db", type=Path, default=Path(os.environ.get("KITCHEN_DB", DEFAULT_DB)))
+    parser.add_argument("--tenants-dir", type=Path,
+                        default=Path(os.environ["KITCHEN_TENANTS_DIR"]) if os.environ.get("KITCHEN_TENANTS_DIR") else None,
+                        help="Directory for per-household SQLite files and shared offers.sqlite3")
+    parser.add_argument("--tenants", default=None,
+                        help="Multi-tenant map: 'house1=token1,house2=token2' or JSON '{\"house1\":\"token1\"}'")
+    parser.add_argument("--household", default=os.environ.get("KITCHEN_HOUSEHOLD"),
+                        help="Household id for stdio mode (stored in --tenants-dir)")
     parser.add_argument("--offers", type=Path, default=Path(os.environ["KITCHEN_OFFERS_FILE"]) if os.environ.get("KITCHEN_OFFERS_FILE") else None,
                         help="Optional Muskelmarkt export to seed the offer cache")
     parser.add_argument("--no-refresh", action="store_true", default=os.environ.get("KITCHEN_NO_REFRESH") == "1",
                         help="Do not fetch offers from the web (tests)")
     parser.add_argument("--host", default=os.environ.get("KITCHEN_HOST", "127.0.0.1"))
     parser.add_argument("--port", type=int, default=int(os.environ.get("KITCHEN_PORT", "8000")))
-    parser.add_argument("--inventory-db", type=Path, help=argparse.SUPPRESS)  # accepted for the old command line
+    parser.add_argument("--inventory-db", type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     logging.basicConfig(level=os.environ.get("KITCHEN_LOG", "INFO"), stream=sys.stderr,
                         format='{"ts":"%(asctime)s","level":"%(levelname)s","logger":"%(name)s","msg":"%(message)s"}')
-    kitchen = Kitchen(args.db, offers_file=args.offers, auto_refresh=not args.no_refresh)
-    server = build_server(kitchen)
+
     if args.transport == "stdio":
-        server.run("stdio")
+        if args.household:
+            tdir = args.tenants_dir or (args.db.parent / "households")
+            manager = TenantManager(tenants_dir=tdir, token_to_house={}, offers_file=args.offers, auto_refresh=not args.no_refresh)
+            kitchen = manager.get(args.household)
+        else:
+            kitchen = Kitchen(args.db, offers_file=args.offers, auto_refresh=not args.no_refresh)
+        build_server(kitchen).run("stdio")
         return 0
+
     import uvicorn
-    app = server.streamable_http_app(host=args.host)
-    token = os.environ.get("KITCHEN_TOKEN")
-    if os.environ.get("KITCHEN_TOKEN_FILE"):  # container secrets are mounted as files
-        token = Path(os.environ["KITCHEN_TOKEN_FILE"]).read_text().strip()
-    if token:
-        app = _require_token(app, token)
+    token_map = _load_token_map(args)
+    app, _, _ = build_http_app(
+        host=args.host,
+        db_path=args.db,
+        tenants_dir=args.tenants_dir,
+        token_to_house=token_map or None,
+        offers_file=args.offers,
+        auto_refresh=not args.no_refresh,
+    )
     uvicorn.run(app, host=args.host, port=args.port, log_level="warning")
     return 0
-
-
-def _require_token(app: Any, token: str) -> Any:
-    """Secret gate for HTTP mode; /healthz stays open for uptime checks.
-
-    Clients that can send headers use `Authorization: Bearer <token>`. ChatGPT and claude.ai connectors only offer OAuth
-    or no authentication, so the same secret also works as a path prefix: https://host/<token>/mcp ("No authentication").
-    """
-    prefix = f"/{token}"
-
-    async def gated(scope, receive, send):  # type: ignore[no-untyped-def]
-        if scope["type"] == "http" and scope.get("path") != "/healthz":
-            path = scope.get("path") or ""
-            headers = dict(scope.get("headers") or [])
-            if path == prefix or path.startswith(prefix + "/"):
-                inner = path[len(prefix):] or "/"
-                scope = dict(scope, path=inner, raw_path=inner.encode())
-            elif headers.get(b"authorization", b"").decode() != f"Bearer {token}":
-                await send({"type": "http.response.start", "status": 401, "headers": [(b"content-type", b"application/json")]})
-                await send({"type": "http.response.body", "body": b'{"error":"unauthorized"}'})
-                return
-        await app(scope, receive, send)
-    return gated
 
 
 if __name__ == "__main__":

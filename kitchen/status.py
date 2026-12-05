@@ -8,9 +8,14 @@ from typing import Any
 
 from .catalog import norm
 from .cooking import CookingMixin
-from .core import MEAL_LABEL, action, envelope
+from .core import KitchenBase, MEAL_LABEL, action, envelope
 from .db import jloads
 from .offers import offer_pack_in_base
+from .pantry import PantryMixin
+from .planning import PlanningMixin
+from .recipes import RecipeMixin
+from .shopping import ShoppingMixin
+from .supplies import SupplyMixin
 from .units import eur, fmt_qty
 
 GUIDE = """Kurzleitfaden für den Agenten:
@@ -27,7 +32,7 @@ GUIDE = """Kurzleitfaden für den Agenten:
 - Antworte kurz, im Ton eines hilfsbereiten Mitbewohners, auf Deutsch, außer der Nutzer schreibt anders."""
 
 
-class StatusMixin(CookingMixin):
+class StatusMixin:
     def get_kitchen_status(self) -> dict[str, Any]:
         def run() -> dict[str, Any]:
             today = self.today()
@@ -60,8 +65,12 @@ class StatusMixin(CookingMixin):
             if any(s["overdue"] for s in shopping):
                 ask_user.append({"question": "Warst du schon einkaufen? Dann buche ich den Einkauf.", "options": ["ja, alles", "ja, aber …", "noch nicht"]})
                 next_actions.append(action("record_purchase", "Wenn eingekauft wurde (rest_of_list_bought=true, missing=[…])"))
-            expiring, leftovers = [], []
-            for lot in self.lots(include_staples=False):
+            expiring, leftovers, low = [], [], []
+            for lot in self.lots():
+                if lot["staple_level"] is not None:
+                    if lot["staple_level"] in ("low", "empty"):
+                        low.append(self.catalog.get(lot["ingredient_id"])["name"])
+                    continue
                 ing = self.catalog.get(lot["ingredient_id"]) if lot["kind"] == "raw" else None
                 bb = self.effective_bb(lot, ing)
                 if lot["kind"] == "prepared":
@@ -70,7 +79,6 @@ class StatusMixin(CookingMixin):
                 elif bb and (bb - today).days <= 2 and lot["qty"] - lot["reserved"] > 0:
                     expiring.append({"name": ing["name"], "qty": fmt_qty(lot["qty"] - lot["reserved"], ing["base_unit"]),
                                      "until": self.day_label(bb), "expired": bb < today})
-            low = [self.catalog.get(l["ingredient_id"])["name"] for l in self.lots() if l["staple_level"] in ("low", "empty")]
             restock = self.restock_preview()
             if restock:
                 next_actions.append(action("update_shopping_list", "Bald Nötiges auf die Liste setzen (kurz bestätigen lassen)",
@@ -195,10 +203,10 @@ class StatusMixin(CookingMixin):
             q = norm(query or "")
             result = []
             for o in self.offers.active_offers(on=today):
-                if wanted_stores and norm(o["store"]) not in wanted_stores:
+                if wanted_stores and o["_norm_store"] not in wanted_stores:
                     continue
                 ing = self.catalog.get(o["ingredient_id"]) if o["ingredient_id"] else None
-                if q and q not in norm(o["name"]) and not any(q in norm(c) for c in o["categories"]) and not (ing and q in norm(ing["name"])):
+                if q and q not in o["_norm_name"] and not any(q in c for c in o["_norm_cats"]) and not (ing and q in norm(ing["name"])):
                     continue
                 if for_shopping_list and o["ingredient_id"] not in list_ings:
                     continue
@@ -232,5 +240,5 @@ class StatusMixin(CookingMixin):
         return self.read(run)
 
 
-class Kitchen(StatusMixin):
+class Kitchen(StatusMixin, CookingMixin, ShoppingMixin, PlanningMixin, RecipeMixin, PantryMixin, SupplyMixin, KitchenBase):
     """The complete kitchen service used by the MCP server."""
