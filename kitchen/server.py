@@ -18,10 +18,13 @@ from typing import Annotated, Any, Callable, Literal
 
 from pydantic import BaseModel, Field
 
+from mcp.server.auth.middleware.auth_context import get_access_token
+from mcp.server.auth.settings import AuthSettings, ClientRegistrationOptions, RevocationOptions
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 
+from .auth import KitchenOAuthProvider, render_login_page
 from .db import KitchenError
 from .offers import OfferStore
 from .status import GUIDE, Kitchen
@@ -71,11 +74,12 @@ class TenantManager:
 
     def __init__(self, *, tenants_dir: Path, token_to_house: dict[str, str], default_db: Path | None = None,
                  offers_db: Path | None = None, offers_file: Path | None = None, auto_refresh: bool = True,
-                 max_open_tenants: int = 64) -> None:
+                 max_open_tenants: int = 64, oauth_provider: KitchenOAuthProvider | None = None) -> None:
         self.tenants_dir = tenants_dir
         self.token_to_house = dict(token_to_house)
         self.default_db = default_db
         self.max_open_tenants = max(1, max_open_tenants)
+        self.oauth_provider = oauth_provider
         self._lock = threading.RLock()
         self._kitchens: OrderedDict[str, Kitchen] = OrderedDict()
         self.offer_store = OfferStore(offers_db or (tenants_dir / "offers.sqlite3"),
@@ -112,6 +116,8 @@ class TenantManager:
                 k.close()
             self._kitchens.clear()
             self.offer_store.close()
+            if self.oauth_provider is not None:
+                self.oauth_provider.close()
 
 
 # --- input models ---------------------------------------------------------------------------
@@ -207,16 +213,35 @@ INSTRUCTIONS = f"""Kitchen Agent: plant Mahlzeiten, Einkäufe und Vorrat eines H
 {GUIDE}"""
 
 
-def build_server(default_kitchen: Kitchen | None = None) -> MCPServer:
-    mcp = MCPServer(name="kitchen-agent", title="Kitchen Agent", version=API_VERSION, instructions=INSTRUCTIONS)
+def build_server(
+    default_kitchen: Kitchen | None = None,
+    *,
+    tenant_manager: TenantManager | None = None,
+    oauth_provider: KitchenOAuthProvider | None = None,
+    auth_settings: AuthSettings | None = None,
+) -> MCPServer:
+    mcp = MCPServer(
+        name="kitchen-agent",
+        title="Kitchen Agent",
+        version=API_VERSION,
+        instructions=INSTRUCTIONS,
+        auth_server_provider=oauth_provider,
+        auth=auth_settings,
+    )
     read = ToolAnnotations(read_only_hint=True, destructive_hint=False, idempotent_hint=True, open_world_hint=False)
     write = ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent_hint=True, open_world_hint=False)
 
     def current() -> Kitchen:
-        k = _active_kitchen.get() or default_kitchen
-        if k is None:
-            raise KitchenError("unauthorized", "Kein Haushalt ausgewählt.")
-        return k
+        k = _active_kitchen.get()
+        if k is not None:
+            return k
+        if tenant_manager is not None:
+            tok = get_access_token()
+            if tok and tok.subject:
+                return tenant_manager.get(tok.subject)
+        if default_kitchen is not None:
+            return default_kitchen
+        raise KitchenError("unauthorized", "Kein Haushalt ausgewählt.")
 
     def guarded(fn: Callable[..., dict[str, Any]]) -> Callable[..., dict[str, Any]]:
         @functools.wraps(fn)
@@ -495,6 +520,58 @@ def build_server(default_kitchen: Kitchen | None = None) -> MCPServer:
         from starlette.responses import JSONResponse
         return JSONResponse({"ok": True, "api_version": API_VERSION})
 
+    if oauth_provider is not None:
+        _sec_headers = {
+            "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'",
+            "X-Frame-Options": "DENY",
+            "Cache-Control": "no-store",
+        }
+
+        @mcp.custom_route("/login", methods=["GET", "POST"])
+        async def login_route(request):  # type: ignore[no-untyped-def]
+            from starlette.responses import HTMLResponse, RedirectResponse
+            if request.method == "GET":
+                req_id = request.query_params.get("req", "")
+                pending = oauth_provider.get_pending(req_id)
+                if pending is None:
+                    return HTMLResponse("Authorization request expired. Please reconnect from your AI app.", status_code=400, headers=_sec_headers)
+                body = render_login_page(req_id=req_id, csrf=pending["csrf"], public_signup=oauth_provider.public_signup)
+                return HTMLResponse(body, headers=_sec_headers)
+
+            ip = (
+                request.headers.get("cf-connecting-ip")
+                or request.headers.get("x-forwarded-for", "").split(",")[0].strip()
+                or (request.client.host if request.client else "unknown")
+            )
+            if not oauth_provider.check_rate_limit(ip):
+                return HTMLResponse("Too many attempts. Please wait a few minutes.", status_code=429, headers=_sec_headers)
+            form = await request.form()
+            req_id = str(form.get("req") or "")
+            csrf = str(form.get("csrf") or "")
+            act = str(form.get("action") or "login")
+            username = str(form.get("username") or "")
+            password = str(form.get("password") or "")
+            invite_code = str(form.get("invite_code") or "")
+            pending = oauth_provider.get_pending(req_id)
+            if pending is None:
+                return HTMLResponse("Authorization request expired. Please reconnect from your AI app.", status_code=400, headers=_sec_headers)
+
+            if act == "register":
+                subject, err = oauth_provider.register_user(username, password, invite_code=invite_code)
+                if err or subject is None:
+                    body = render_login_page(req_id=req_id, csrf=pending["csrf"], public_signup=oauth_provider.public_signup,
+                                             error=err or "Registration failed.", mode="register", username=username)
+                    return HTMLResponse(body, status_code=400, headers=_sec_headers)
+            else:
+                subject = oauth_provider.authenticate_user(username, password)
+                if subject is None:
+                    body = render_login_page(req_id=req_id, csrf=pending["csrf"], public_signup=oauth_provider.public_signup,
+                                             error="Invalid household name or password.", mode="login", username=username)
+                    return HTMLResponse(body, status_code=401, headers=_sec_headers)
+
+            redirect_url = oauth_provider.complete_authorization(req_id, csrf, subject)
+            return RedirectResponse(redirect_url, status_code=302, headers=_sec_headers)
+
     return mcp
 
 
@@ -504,10 +581,43 @@ def build_http_app(
     db_path: Path = DEFAULT_DB,
     tenants_dir: Path | None = None,
     token_to_house: dict[str, str] | None = None,
+    issuer_url: str | None = None,
+    invite_codes: list[str] | None = None,
+    public_signup: bool = False,
+    max_households: int = 500,
     offers_file: Path | None = None,
     auto_refresh: bool = True,
 ) -> tuple[Any, TenantManager | None, Kitchen | None]:
-    """Build the Streamable HTTP ASGI app (single-tenant or multi-tenant)."""
+    """Build the Streamable HTTP ASGI app (OAuth 2.1 multi-tenant, static-token multi-tenant, or single-tenant)."""
+    if issuer_url:
+        tdir = tenants_dir or (db_path.parent / "households")
+        issuer = issuer_url.rstrip("/")
+        oauth_provider = KitchenOAuthProvider(
+            tdir / "auth.sqlite3",
+            issuer_url=issuer,
+            invite_codes=invite_codes,
+            public_signup=public_signup,
+            max_households=max_households,
+        )
+        manager = TenantManager(
+            tenants_dir=tdir,
+            token_to_house=token_to_house or {},
+            offers_file=offers_file,
+            auto_refresh=auto_refresh,
+            oauth_provider=oauth_provider,
+        )
+        auth_settings = AuthSettings(
+            issuer_url=issuer,  # type: ignore[arg-type]
+            resource_server_url=f"{issuer}/mcp",  # type: ignore[arg-type]
+            validate_token_resource=True,
+            client_registration_options=ClientRegistrationOptions(
+                enabled=True, valid_scopes=["kitchen"], default_scopes=["kitchen"]
+            ),
+            revocation_options=RevocationOptions(enabled=True),
+        )
+        server = build_server(None, tenant_manager=manager, oauth_provider=oauth_provider, auth_settings=auth_settings)
+        app = _oauth_session_guard(server.streamable_http_app(host=host), oauth_provider)
+        return app, manager, None
     if token_to_house:
         single_default = set(token_to_house.values()) == {"default"} and tenants_dir is None
         tdir = tenants_dir or (db_path.parent / "households")
@@ -525,6 +635,50 @@ def build_http_app(
     kitchen = Kitchen(db_path, offers_file=offers_file, auto_refresh=auto_refresh)
     server = build_server(kitchen)
     return server.streamable_http_app(host=host), None, kitchen
+
+
+def _oauth_session_guard(app: Any, oauth_provider: KitchenOAuthProvider) -> Any:
+    """Bind MCP session IDs to the OAuth subject that created them, blocking cross-user session reuse."""
+    session_owner: dict[str, str] = {}
+    session_lock = threading.Lock()
+
+    async def guarded_app(scope, receive, send):  # type: ignore[no-untyped-def]
+        if scope["type"] != "http" or scope.get("path") != "/mcp":
+            await app(scope, receive, send)
+            return
+        headers = {k.lower(): v for k, v in (scope.get("headers") or [])}
+        auth = headers.get(b"authorization", b"").decode("latin1")
+        subject: str | None = None
+        if auth.startswith("Bearer "):
+            tok = await oauth_provider.load_access_token(auth[7:].strip())
+            if tok and tok.subject:
+                subject = tok.subject
+        req_sid = headers.get(b"mcp-session-id", b"").decode("latin1").strip()
+        if req_sid and subject:
+            with session_lock:
+                owner = session_owner.get(req_sid)
+                if owner is not None and owner != subject:
+                    await send({"type": "http.response.start", "status": 403, "headers": [(b"content-type", b"application/json")]})
+                    await send({"type": "http.response.body", "body": b'{"error":"forbidden"}'})
+                    return
+                if scope.get("method") == "DELETE":
+                    session_owner.pop(req_sid, None)
+
+        async def tracked_send(message):  # type: ignore[no-untyped-def]
+            if subject and message["type"] == "http.response.start":
+                for k, v in message.get("headers") or ():
+                    if k.lower() == b"mcp-session-id":
+                        sid = v.decode("latin1").strip()
+                        if sid:
+                            with session_lock:
+                                if len(session_owner) >= 10000:
+                                    session_owner.pop(next(iter(session_owner)))
+                                session_owner[sid] = subject
+            await send(message)
+
+        await app(scope, receive, tracked_send)
+
+    return guarded_app
 
 
 def _tenant_gate(app: Any, manager: TenantManager) -> Any:
@@ -625,6 +779,14 @@ def main(argv: list[str] | None = None) -> int:
                         help="Directory for per-household SQLite files and shared offers.sqlite3")
     parser.add_argument("--tenants", default=None,
                         help="Multi-tenant map: 'house1=token1,house2=token2' or JSON '{\"house1\":\"token1\"}'")
+    parser.add_argument("--issuer-url", default=os.environ.get("KITCHEN_ISSUER_URL"),
+                        help="Public base URL (e.g. https://kitchen.example.com) to enable MCP OAuth 2.1 login")
+    parser.add_argument("--invite-code", default=os.environ.get("KITCHEN_INVITE_CODE"),
+                        help="Comma-separated invite code(s) for family & friends OAuth signup")
+    parser.add_argument("--public-signup", action="store_true", default=os.environ.get("KITCHEN_PUBLIC_SIGNUP") == "1",
+                        help="Allow anyone to create a household via OAuth without an invite code")
+    parser.add_argument("--max-households", type=int, default=int(os.environ.get("KITCHEN_MAX_HOUSEHOLDS", "500")),
+                        help="Maximum number of OAuth households on this server")
     parser.add_argument("--household", default=os.environ.get("KITCHEN_HOUSEHOLD"),
                         help="Household id for stdio mode (stored in --tenants-dir)")
     parser.add_argument("--offers", type=Path, default=Path(os.environ["KITCHEN_OFFERS_FILE"]) if os.environ.get("KITCHEN_OFFERS_FILE") else None,
@@ -650,11 +812,19 @@ def main(argv: list[str] | None = None) -> int:
 
     import uvicorn
     token_map = _load_token_map(args)
+    raw_invites = args.invite_code or ""
+    if os.environ.get("KITCHEN_INVITE_CODE_FILE"):
+        raw_invites = Path(os.environ["KITCHEN_INVITE_CODE_FILE"]).read_text(encoding="utf-8")
+    invite_codes = [c.strip() for c in re.split(r"[,\n]+", raw_invites) if c.strip()]
     app, _, _ = build_http_app(
         host=args.host,
         db_path=args.db,
         tenants_dir=args.tenants_dir,
         token_to_house=token_map or None,
+        issuer_url=args.issuer_url,
+        invite_codes=invite_codes,
+        public_signup=args.public_signup,
+        max_households=args.max_households,
         offers_file=args.offers,
         auto_refresh=not args.no_refresh,
     )
