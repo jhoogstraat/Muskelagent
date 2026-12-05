@@ -4,7 +4,14 @@ services:
     build: .
     restart: unless-stopped
     environment:
-      # Single household: set KITCHEN_TOKEN. Multiple households: set KITCHEN_TENANTS="alice=tok1,bob=tok2" (or JSON).
+      # Recommended for public / family & friends: MCP OAuth 2.1 (set KITCHEN_ISSUER_URL=https://kitchen.your-domain.com)
+      #   Invite-only (default): set KITCHEN_INVITE_CODE (or run `python -m kitchen.auth create-invite`).
+      #   Open public signup: set KITCHEN_PUBLIC_SIGNUP=1 (capped by KITCHEN_MAX_HOUSEHOLDS, default 500).
+      KITCHEN_ISSUER_URL: ${KITCHEN_ISSUER_URL:-}
+      KITCHEN_INVITE_CODE: ${KITCHEN_INVITE_CODE:-}
+      KITCHEN_PUBLIC_SIGNUP: ${KITCHEN_PUBLIC_SIGNUP:-0}
+      KITCHEN_MAX_HOUSEHOLDS: ${KITCHEN_MAX_HOUSEHOLDS:-500}
+      # Legacy static-token modes (used when KITCHEN_ISSUER_URL is unset):
       KITCHEN_TOKEN: ${KITCHEN_TOKEN:-}
       KITCHEN_TENANTS: ${KITCHEN_TENANTS:-}
       KITCHEN_TENANTS_DIR: /data/households
