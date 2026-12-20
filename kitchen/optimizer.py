@@ -64,10 +64,10 @@ def _combos(opts: list[Option], need: float) -> list[tuple[list[tuple[Option, in
     if packs:
         ranges = [range(0, math.ceil(need / (o.pack_qty or 1.0)) + 1) for o in packs]
         for counts in itertools.product(*ranges):
-            qty = sum(c * (o.pack_qty or 0.0) for c, o in zip(counts, packs))
+            qty = sum(c * (o.pack_qty or 0.0) for c, o in zip(counts, packs, strict=True))
             if qty + 1e-9 < need or not any(counts):
                 continue
-            chosen: list[tuple[Option, int | float]] = [(o, c) for o, c in zip(packs, counts) if c]
+            chosen: list[tuple[Option, int | float]] = [(o, c) for o, c in zip(packs, counts, strict=True) if c]
             result.append((chosen, qty, sum(c * o.price_cents for o, c in chosen)))
     return result
 

@@ -102,7 +102,7 @@ class RecipeService:
         warnings: list[str] = []
         rows = []
         clarify: list[dict[str, Any]] = []
-        for position, raw in enumerate(ingredients):
+        for raw in ingredients:
             raw = {"name": raw} if isinstance(raw, str) else dict(raw)
             amount = parse_item(raw["name"], raw.get("qty"), raw.get("unit"))
             try:

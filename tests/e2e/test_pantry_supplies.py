@@ -3,16 +3,12 @@
 from __future__ import annotations
 
 import asyncio
-import json
-import subprocess
 import sys
-import urllib.error
-import urllib.request
 from pathlib import Path
 
 import pytest
 
-from harness import CARBONARA, CURRY, FIXTURE, LACHS, MONDAY, OMELETT, PASTA, ROOT, http_kitchen, http_server, items, kitchen
+from harness import CURRY, FIXTURE, MONDAY, ROOT, items, kitchen
 
 INTENT_TOOLS = {
     "get_kitchen_status", "plan_meals", "revise_plan", "confirm_plan", "get_shopping_list", "update_shopping_list",
@@ -179,7 +175,6 @@ def test_storage_pruning_clears_expired_results_while_keeping_undo(tmp_path):
 
 def test_database_v2_to_v3_migration_adds_batch_columns(db):
     """A version-2 database upgrades cleanly to version 3 with batch_id/batch_role columns on meal_slot."""
-    import sqlite3
     sys.path.insert(0, str(ROOT))
     from kitchen.db import MIGRATIONS, SCHEMA, connect, migrate
     conn = connect(db)
