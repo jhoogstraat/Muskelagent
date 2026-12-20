@@ -1,5 +1,5 @@
 [tools]
-"ubi:openai/tunnel-client" = "0.0.10"
+"github:openai/tunnel-client" = "0.0.10"
 uv = "latest"
 
 [env]

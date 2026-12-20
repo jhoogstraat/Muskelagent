@@ -13,7 +13,7 @@ from typing import Any, Callable, Mapping
 from .catalog import Catalog, load_seed, norm, parse_restriction, violations
 from .db import (Clock, KitchenError, connect, jdumps, jloads, migrate,
                  new_id, prune_history, revert_event, utc_now)
-from .offers import OfferService, OfferStore, offer_pack_in_base
+from .offers import OfferService, OfferStore, offer_metrics, offer_pack_in_base
 from .units import eur
 
 DEDUP_SECONDS = 120
@@ -297,12 +297,7 @@ class KitchenBase:
             if not offer_pack_in_base(o, ing):
                 continue
             protein = (o["nutrition"] or {}).get("protein_g")
-            per_euro = None
-            if protein and o["pack_amount"] and o["pack_unit"] in ("g", "ml"):
-                per_euro = round(protein * o["pack_amount"] / 100 / (o["price_cents"] / 100), 1)
-            disc = None
-            if o["regular_price_cents"] and o["regular_price_cents"] > o["price_cents"]:
-                disc = round(100 * (1 - o["price_cents"] / o["regular_price_cents"]))
+            per_euro, disc = offer_metrics(o)
             is_pref = o["store"] in pref_set
             rank = (
                 1 if is_pref else 0,

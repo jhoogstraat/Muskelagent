@@ -3,23 +3,15 @@
 from __future__ import annotations
 
 import html
-import ipaddress
 import json
 import re
-import socket
-import urllib.error
-import urllib.parse
-import urllib.request
 from html.parser import HTMLParser
 from typing import Any, Callable
 
 from .core import KitchenBase, action, envelope
 from .db import KitchenError
+from .net import fetch_text as fetch_url_text
 from .recipes import RecipeService
-
-USER_AGENT = "Muskelagent-Kitchen/2.0 (+https://github.com/muskelagent)"
-DEFAULT_TIMEOUT = 12.0
-MAX_HTML_BYTES = 2 * 1024 * 1024  # 2 MiB
 
 _ISO_DURATION_RE = re.compile(
     r"^P(?:(?P<days>\d+)D)?(?:T(?:(?P<hours>\d+)H)?(?:(?P<minutes>\d+)M)?(?:(?P<seconds>\d+)S)?)?$",
@@ -68,53 +60,6 @@ class _JsonLdExtractor(HTMLParser):
                 self.blocks.append(text)
             self._in_jsonld = False
             self._buf = []
-
-
-def _validate_public_url(url: str) -> str:
-    parsed = urllib.parse.urlparse(url.strip())
-    if parsed.scheme not in ("http", "https") or not parsed.hostname:
-        raise KitchenError("validation_error", "Bitte eine gültige http(s)-URL angeben.")
-    host = parsed.hostname
-    if host.lower() in ("localhost", "127.0.0.1", "::1", "0.0.0.0"):
-        raise KitchenError("validation_error", "Lokale Adressen sind für den Rezept-Import nicht erlaubt.")
-    try:
-        ip = ipaddress.ip_address(host)
-        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast:
-            raise KitchenError("validation_error", "Private oder lokale IP-Adressen sind nicht erlaubt.")
-    except ValueError:
-        try:
-            infos = socket.getaddrinfo(host, None)
-            for info in infos:
-                addr = info[4][0]
-                ip = ipaddress.ip_address(addr)
-                if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast:
-                    raise KitchenError("validation_error", "Ziel-Host löst auf eine private/lokale IP auf.")
-        except socket.gaierror:
-            pass  # Let the HTTP fetch report DNS failure cleanly
-    return parsed.geturl()
-
-
-def fetch_url_text(url: str, *, timeout: float = DEFAULT_TIMEOUT) -> str:
-    clean_url = _validate_public_url(url)
-    req = urllib.request.Request(
-        clean_url,
-        headers={
-            "User-Agent": USER_AGENT,
-            "Accept": "text/html,application/xhtml+xml,application/ld+json,application/json;q=0.9,*/*;q=0.8",
-            "Accept-Language": "de-DE,de;q=0.9,en;q=0.8",
-        },
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            raw = resp.read(MAX_HTML_BYTES + 1)
-            if len(raw) > MAX_HTML_BYTES:
-                raw = raw[:MAX_HTML_BYTES]
-            charset = resp.headers.get_content_charset() or "utf-8"
-            return raw.decode(charset, errors="replace")
-    except urllib.error.HTTPError as err:
-        raise KitchenError("fetch_error", f"Seite antwortete mit HTTP {err.code}.", {"url": clean_url, "status": err.code}) from err
-    except (urllib.error.URLError, TimeoutError, OSError) as err:
-        raise KitchenError("fetch_error", f"Seite konnte nicht geladen werden: {err}", {"url": clean_url}) from err
 
 
 def parse_iso_duration_minutes(value: Any) -> int | None:

@@ -25,14 +25,25 @@ Talk normally. Examples:
 | „Klopapier ist fast alle“, „Zahnpasta hab ich mitgenommen“ | Household supplies: on the list right away / restock rhythm learned |
 | „Wie lange reicht das Spülmittel noch?“ | Estimated from how fast you use it; due supplies join the next shopping trip by themselves |
 | „Ich vertrage keine Laktose“, „kein Aldi mehr“ | Saved as hard rules / store preferences |
+| „Sonntag 4 Portionen Curry für Mo–Do Mittag vorkochen“ | Batch-cooking plan: buys ingredients once, links Meal-Prep lot automatically |
+| „Importier das Rezept von chefkoch.de/…“ | Parses schema.org JSON-LD (ingredients, servings, times, macros) and saves it |
+| „Scan Barcode 4311501641234“ | OpenFoodFacts lookup for exact per-100g macros, pack size, and allergens |
 | „Mach das rückgängig“ | Last change undone |
 
-## Tools (MCP)
+## Tools & Resources (MCP)
 
-17 intent tools: `get_kitchen_status` (entry point with guide), `plan_meals`, `revise_plan`, `confirm_plan`,
+20 intent tools: `get_kitchen_status` (entry point with guide), `plan_meals`, `revise_plan`, `confirm_plan`,
 `get_shopping_list`, `update_shopping_list`, `record_purchase`, `record_cooking`, `skip_meal`, `get_pantry`,
-`update_pantry`, `find_recipes`, `save_recipe`, `manage_household`, `find_offers`, `get_insights`,
-`undo_last_action`. Every answer is an envelope with `summary`, `data`, `next_actions`, `ask_user`, `warnings`.
+`update_pantry`, `find_recipes`, `save_recipe`, `import_recipe`, `lookup_product`, `manage_household`,
+`find_offers`, `get_insights`, `get_proactive_digest`, `undo_last_action`. Every answer is an envelope with
+`summary`, `data`, `next_actions`, `ask_user`, `warnings`.
+
+5 live JSON MCP Resources: `kitchen://status`, `kitchen://shopping-list`, `kitchen://pantry/expiring`,
+`kitchen://plan/current`, `kitchen://digest`.
+
+Proactive HTTP endpoint: `GET /digest` (and `GET /api/digest`, supporting Bearer token, secret URL prefix, or
+OAuth 2.1 access token) returns structured expiry, thaw, meal, restock, and offer alerts plus a ready-to-send
+Telegram / Home Assistant `message`.
 
 ## Run
 
@@ -68,8 +79,9 @@ KITCHEN_TOKEN=… .venv/bin/python -m kitchen.server --transport http --host 0.0
 End-to-end only.
 
 ```bash
-mise run test         # 24 scenarios over MCP against the real server process (stdio + HTTP), pinned to a fixture week
-mise run test:agent   # Claude itself plays a week from plain German sentences; transcript in tests/agent/last-run.md
+uv run ty check kitchen  # static type check
+mise run test            # 42 e2e scenarios over MCP (stdio + HTTP), pinned to a fixture week
+mise run test:agent      # Claude itself plays a week from plain German sentences; transcript in tests/agent/last-run.md
 ```
 
 ## Offer extractor

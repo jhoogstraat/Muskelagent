@@ -8,6 +8,7 @@ from typing import Any
 from .catalog import norm, violations
 from .core import KitchenBase, MEAL_LABEL, action, envelope
 from .db import utc_now
+from .offers import offer_metrics
 from .pantry import PantryService
 from .shopping import ShoppingService
 from .units import eur, fmt_qty
@@ -295,13 +296,7 @@ class DigestService:
             if restrictions and ing and violations(ing, restrictions):
                 continue
             matches_recipe = bool(o["ingredient_id"] and o["ingredient_id"] in saved_recipe_ings)
-            protein = (o["nutrition"] or {}).get("protein_g")
-            per_euro = None
-            if protein and o["pack_amount"] and o["price_cents"] and o["pack_unit"] in ("g", "ml"):
-                per_euro = round(protein * o["pack_amount"] / 100 / (o["price_cents"] / 100), 1)
-            disc = None
-            if o["price_cents"] and o["regular_price_cents"] and o["regular_price_cents"] > o["price_cents"]:
-                disc = round(100 * (1 - o["price_cents"] / o["regular_price_cents"]))
+            per_euro, disc = offer_metrics(o)
 
             # Only highlight offers that either match saved recipes, have strong protein/€, or strong discount
             if not matches_recipe and (per_euro is None or per_euro < (30 if has_protein_target else 40)) and (disc is None or disc < 25):

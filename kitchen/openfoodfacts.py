@@ -2,19 +2,14 @@
 
 from __future__ import annotations
 
-import json
 import re
-import urllib.error
 import urllib.parse
-import urllib.request
 from typing import Any, Callable
 
 from .core import KitchenBase, action, envelope
 from .db import KitchenError, utc_now
+from .net import fetch_json
 from .units import fmt_qty, parse_item
-
-USER_AGENT = "Muskelagent-Kitchen/2.0 (+https://github.com/muskelagent)"
-DEFAULT_TIMEOUT = 10.0
 
 _BARCODE_RE = re.compile(r"^\d{8,14}$")
 _PACK_RE = re.compile(r"(?:(\d+)\s*[x×]\s*)?(\d+(?:[.,]\d+)?)\s*(kg|g|ml|cl|dl|l)\b", re.IGNORECASE)
@@ -36,23 +31,6 @@ _OFF_ALLERGEN_MAP = {
     "crustaceans": "crustaceans",
     "molluscs": "molluscs",
 }
-
-
-def fetch_json(url: str, *, timeout: float = DEFAULT_TIMEOUT) -> dict[str, Any]:
-    req = urllib.request.Request(
-        url,
-        headers={
-            "User-Agent": USER_AGENT,
-            "Accept": "application/json",
-        },
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return json.loads(resp.read().decode("utf-8", errors="replace"))
-    except urllib.error.HTTPError as err:
-        raise KitchenError("fetch_error", f"OpenFoodFacts antwortete mit HTTP {err.code}.", {"status": err.code}) from err
-    except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError) as err:
-        raise KitchenError("fetch_error", f"OpenFoodFacts-Abfrage fehlgeschlagen: {err}") from err
 
 
 def _parse_pack_size(product: dict[str, Any]) -> tuple[float | None, str]:
