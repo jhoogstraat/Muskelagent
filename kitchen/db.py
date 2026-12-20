@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 # Tables whose changes are recorded for undo. Every one has a TEXT/INTEGER primary key `id`.
 TRACKED_TABLES = (
@@ -201,6 +201,7 @@ CREATE INDEX IF NOT EXISTS idx_res_item ON reservation (shopping_item_id, status
 CREATE INDEX IF NOT EXISTS idx_ri_recipe ON recipe_ingredient (recipe_id, position);
 CREATE INDEX IF NOT EXISTS idx_slot_plan ON meal_slot (plan_id, status);
 CREATE INDEX IF NOT EXISTS idx_slot_date ON meal_slot (status, date_on);
+CREATE INDEX IF NOT EXISTS idx_slot_batch ON meal_slot (batch_id, batch_role);
 CREATE INDEX IF NOT EXISTS idx_trip_status ON shopping_trip (status, planned_on);
 CREATE INDEX IF NOT EXISTS idx_trip_plan ON shopping_trip (plan_id);
 CREATE INDEX IF NOT EXISTS idx_item_trip ON shopping_item (trip_id, status);
@@ -274,6 +275,10 @@ MIGRATIONS: dict[int, str] = {
         level TEXT NOT NULL DEFAULT 'ok' CHECK (level IN ('ok','low','empty')), level_on TEXT,
         snoozed_until TEXT, tracking INTEGER NOT NULL DEFAULT 1, updated_at TEXT NOT NULL
     );
+    """,
+    3: """
+    ALTER TABLE meal_slot ADD COLUMN batch_id TEXT;
+    ALTER TABLE meal_slot ADD COLUMN batch_role TEXT CHECK (batch_role IN ('cook','eat'));
     """,
 }
 

@@ -11,9 +11,12 @@ from .catalog import norm, violations
 from .cooking import CookingService
 from .core import KitchenBase, MEAL_LABEL, action, envelope
 from .db import jloads
+from .digest import DigestService
 from .offers import OfferStore, offer_pack_in_base
+from .openfoodfacts import OpenFoodFactsService
 from .pantry import PantryService
 from .planning import PlanningService
+from .recipe_import import RecipeImportService
 from .recipes import RecipeService
 from .shopping import ShoppingService
 from .supplies import SupplyService
@@ -297,8 +300,11 @@ class Kitchen:
         self.shopping = ShoppingService(self.core, self.pantry, self.supplies)
         self.pantry.sync_restock = self.shopping.sync_restock
         self.recipes = RecipeService(self.core, self.pantry)
+        self.recipe_import = RecipeImportService(self.core, self.recipes)
+        self.openfoodfacts = OpenFoodFactsService(self.core)
         self.cooking = CookingService(self.core, self.pantry, self.recipes)
         self.planning = PlanningService(self.core, self.pantry, self.recipes, self.shopping)
+        self.digest = DigestService(self.core, self.pantry, self.shopping)
         self.status = StatusService(self.core, self.pantry, self.recipes, self.shopping)
 
     @property
@@ -387,3 +393,19 @@ class Kitchen:
 
     def undo_last_action(self) -> dict[str, Any]:
         return self.core.undo_last_action()
+
+    def get_proactive_digest(self, *, expiry_days: int = 2, include_offers: bool = True, offer_limit: int = 5) -> dict[str, Any]:
+        return self.digest.get_proactive_digest(expiry_days=expiry_days, include_offers=include_offers, offer_limit=offer_limit)
+
+    def get_current_plan(self) -> dict[str, Any]:
+        return self.planning.get_current_plan()
+
+    def import_recipe(self, *, url: str | None = None, html_or_jsonld: str | None = None, save: bool = True,
+                      name_override: str | None = None, servings_override: float | None = None) -> dict[str, Any]:
+        return self.recipe_import.import_recipe(url=url, html_or_jsonld=html_or_jsonld, save=save,
+                                                name_override=name_override, servings_override=servings_override)
+
+    def lookup_product(self, *, barcode: str | None = None, query: str | None = None, limit: int = 5,
+                       save_to_catalog: bool = False, ingredient_name: str | None = None) -> dict[str, Any]:
+        return self.openfoodfacts.lookup_product(barcode=barcode, query=query, limit=limit,
+                                                 save_to_catalog=save_to_catalog, ingredient_name=ingredient_name)
