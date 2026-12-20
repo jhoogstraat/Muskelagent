@@ -139,11 +139,12 @@ def _load_supplies(conn: sqlite3.Connection) -> int:
 
 
 def _load_food(conn: sqlite3.Connection) -> int:
-    if conn.execute("SELECT 1 FROM ingredient WHERE is_builtin = 1 AND is_supply = 0 LIMIT 1").fetchone():
-        return 0
     try:
         from .catalog_seed import SEED
     except ImportError:
+        return 0
+    stamp = f"{len(SEED)}:{sum(len(s.get('synonyms') or ()) for s in SEED)}"
+    if (conn.execute("SELECT value FROM meta WHERE key = 'food_seed'").fetchone() or [None])[0] == stamp:
         return 0
     now = utc_now()
     rows = [
@@ -164,6 +165,12 @@ def _load_food(conn: sqlite3.Connection) -> int:
         "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,?,?)",
         rows,
     )
+    syn_updates = [(jdumps(item.get("synonyms") or []), now, item["name"]) for item in SEED]
+    conn.executemany(
+        "UPDATE ingredient SET synonyms = ?, updated_at = ? WHERE name = ? AND is_builtin = 1 AND is_supply = 0",
+        syn_updates,
+    )
+    conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('food_seed', ?)", (stamp,))
     return len(SEED)
 
 
@@ -224,6 +231,16 @@ class Catalog:
         if not self._loaded:
             self._load()
         return self._terms
+
+    def exact_map(self) -> dict[str, str]:
+        if not self._loaded:
+            self._load()
+        return self._exact
+
+    def custom_terms(self) -> list[tuple[str, str]]:
+        if not self._loaded:
+            self._load()
+        return [(t, iid) for t, iid in self._terms if not self._by_id[iid]["is_builtin"] and not self._by_id[iid].get("is_supply")]
 
     def get(self, ingredient_id: str) -> Mapping[str, Any]:
         if not self._loaded:

@@ -12,18 +12,22 @@ import datetime as dt
 from typing import Any
 
 from .catalog import norm
+from .core import KitchenBase
 from .db import utc_now
 from .units import fmt_packs, fmt_qty
 
 LEVEL_LABEL = {"ok": "da", "low": "knapp", "empty": "leer"}
 
 
-class SupplyMixin:
+class SupplyService:
+    def __init__(self, core: KitchenBase) -> None:
+        self.core = core
+
     def qty_label(self, qty: float, ing: dict[str, Any]) -> str:
         return fmt_packs(qty) if ing.get("is_supply") else fmt_qty(qty, ing["base_unit"])
 
     def _persons(self) -> int:
-        return max(1, len(self.members()))
+        return max(1, len(self.core.members()))
 
     def _default_days_per_pack(self, ing: dict[str, Any]) -> float:
         days = float(ing.get("restock_days") or 30)
@@ -32,7 +36,7 @@ class SupplyMixin:
         return max(3.0, round(days, 1))
 
     def supply_state(self, ing_id: str) -> dict[str, Any] | None:
-        row = self.conn.execute("SELECT * FROM supply_state WHERE id = ?", (ing_id,)).fetchone()
+        row = self.core.conn.execute("SELECT * FROM supply_state WHERE id = ?", (ing_id,)).fetchone()
         return dict(row) if row else None
 
     def _supply_upsert(self, ing: dict[str, Any], **values: Any) -> dict[str, Any]:
@@ -41,18 +45,18 @@ class SupplyMixin:
         if state is None:
             values.setdefault("days_per_pack", self._default_days_per_pack(ing))
             cols = ["id", *values]
-            self.conn.execute(f"INSERT INTO supply_state ({', '.join(cols)}) VALUES ({', '.join('?' for _ in cols)})",
-                              [ing["id"], *values.values()])
+            self.core.conn.execute(f"INSERT INTO supply_state ({', '.join(cols)}) VALUES ({', '.join('?' for _ in cols)})",
+                                   [ing["id"], *values.values()])
         else:
-            self.conn.execute(f"UPDATE supply_state SET {', '.join(f'{k} = ?' for k in values)} WHERE id = ?",
-                              [*values.values(), ing["id"]])
+            self.core.conn.execute(f"UPDATE supply_state SET {', '.join(f'{k} = ?' for k in values)} WHERE id = ?",
+                                   [*values.values(), ing["id"]])
         return self.supply_state(ing["id"])  # type: ignore[return-value]
 
     def supply_due_on(self, state: dict[str, Any] | None) -> dt.date | None:
         if not state or not state["tracking"]:
             return None
         if state["level"] in ("low", "empty"):
-            return dt.date.fromisoformat(state["level_on"]) if state["level_on"] else self.today()
+            return dt.date.fromisoformat(state["level_on"]) if state["level_on"] else self.core.today()
         if not state["last_bought_on"]:
             return None
         due = dt.date.fromisoformat(state["last_bought_on"]) + dt.timedelta(days=round(state["packs"] * state["days_per_pack"]))
@@ -123,12 +127,12 @@ class SupplyMixin:
     # --- what is due ---------------------------------------------------------------------------
     def supplies_due(self, until: dt.date) -> list[dict[str, Any]]:
         result = []
-        for row in self.conn.execute("SELECT * FROM supply_state WHERE tracking = 1"):
+        for row in self.core.conn.execute("SELECT * FROM supply_state WHERE tracking = 1"):
             state = dict(row)
             due = self.supply_due_on(state)
             if due is None or due > until:
                 continue
-            ing = self.catalog.get(state["id"])
+            ing = self.core.catalog.get(state["id"])
             result.append({"ing": ing, "due_on": due, "level": state["level"], "state": state, "reason": self._supply_reason(state, due)})
         result.sort(key=lambda r: (r["due_on"], r["ing"]["name"]))
         return result
@@ -139,17 +143,17 @@ class SupplyMixin:
         if state["level"] == "low":
             return "ist knapp"
         last = dt.date.fromisoformat(state["last_bought_on"])
-        weeks = (self.today() - last).days / 7
-        ago = f"vor {round(weeks)} Wochen" if weeks >= 1.5 else f"vor {(self.today() - last).days} Tagen"
-        when = "müsste bald leer sein" if due >= self.today() else "müsste schon leer sein"
+        weeks = (self.core.today() - last).days / 7
+        ago = f"vor {round(weeks)} Wochen" if weeks >= 1.5 else f"vor {(self.core.today() - last).days} Tagen"
+        when = "müsste bald leer sein" if due >= self.core.today() else "müsste schon leer sein"
         return f"zuletzt {ago} gekauft, {when}"
 
     def supply_overview(self, query: str | None = None) -> list[dict[str, Any]]:
-        today, rows = self.today(), []
-        for row in self.conn.execute("SELECT s.*, i.name FROM supply_state s JOIN ingredient i ON i.id = s.id ORDER BY i.name"):
+        today, rows = self.core.today(), []
+        for row in self.core.conn.execute("SELECT s.*, i.name FROM supply_state s JOIN ingredient i ON i.id = s.id ORDER BY i.name"):
             state = dict(row)
             if query:
-                ing = self.catalog.get(state["id"])
+                ing = self.core.catalog.get(state["id"])
                 if not any(norm(query) in norm(label) for label in [ing["name"], *ing["synonyms"]]):
                     continue
             due = self.supply_due_on(state)
@@ -171,5 +175,5 @@ class SupplyMixin:
         return rows
 
     def low_staples(self) -> list[dict[str, Any]]:
-        rows = self.conn.execute("SELECT * FROM lot WHERE staple_level IN ('low','empty') AND status IN ('sealed','opened')")
-        return [{"ing": self.catalog.get(r["ingredient_id"]), "level": r["staple_level"]} for r in rows]
+        rows = self.core.conn.execute("SELECT * FROM lot WHERE staple_level IN ('low','empty') AND status IN ('sealed','opened')")
+        return [{"ing": self.core.catalog.get(r["ingredient_id"]), "level": r["staple_level"]} for r in rows]

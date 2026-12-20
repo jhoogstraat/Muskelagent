@@ -13,9 +13,11 @@ import os
 import re
 import sys
 import threading
+import time
 from pathlib import Path
 from typing import Annotated, Any, Callable, Literal
 
+import anyio
 from pydantic import BaseModel, Field
 
 from mcp.server.auth.middleware.auth_context import get_access_token
@@ -25,7 +27,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 
 from .auth import KitchenOAuthProvider, render_login_page
-from .db import KitchenError
+from .db import KitchenError, connect
 from .offers import OfferStore
 from .status import GUIDE, Kitchen
 
@@ -69,6 +71,64 @@ def parse_tenants(raw: str) -> dict[str, str]:
     return token_to_house
 
 
+class SessionRegistry:
+    """Thread-safe MCP session -> owner binding with SQLite persistence across restarts."""
+
+    def __init__(self, db_path: Path | None = None, *, max_cached: int = 10000) -> None:
+        self._lock = threading.Lock()
+        self._cache: OrderedDict[str, str] = OrderedDict()
+        self._max_cached = max_cached
+        self._conn = connect(db_path) if db_path is not None else None
+        if self._conn is not None:
+            self._conn.execute(
+                "CREATE TABLE IF NOT EXISTS mcp_session (sid TEXT PRIMARY KEY, owner TEXT NOT NULL, updated_at REAL NOT NULL)"
+            )
+            self._conn.commit()
+
+    def get(self, sid: str) -> str | None:
+        with self._lock:
+            owner = self._cache.get(sid)
+            if owner is not None:
+                self._cache.move_to_end(sid)
+                return owner
+            if self._conn is not None:
+                row = self._conn.execute("SELECT owner FROM mcp_session WHERE sid = ?", (sid,)).fetchone()
+                if row is not None:
+                    self._remember(sid, row[0])
+                    return row[0]
+            return None
+
+    def bind(self, sid: str, owner: str) -> None:
+        with self._lock:
+            self._remember(sid, owner)
+            if self._conn is not None:
+                self._conn.execute(
+                    "INSERT OR REPLACE INTO mcp_session (sid, owner, updated_at) VALUES (?, ?, ?)",
+                    (sid, owner, time.time()),
+                )
+                self._conn.commit()
+
+    def delete(self, sid: str) -> None:
+        with self._lock:
+            self._cache.pop(sid, None)
+            if self._conn is not None:
+                self._conn.execute("DELETE FROM mcp_session WHERE sid = ?", (sid,))
+                self._conn.commit()
+
+    def _remember(self, sid: str, owner: str) -> None:
+        self._cache[sid] = owner
+        self._cache.move_to_end(sid)
+        while len(self._cache) > self._max_cached:
+            self._cache.popitem(last=False)
+
+    def close(self) -> None:
+        with self._lock:
+            self._cache.clear()
+            if self._conn is not None:
+                self._conn.close()
+                self._conn = None
+
+
 class TenantManager:
     """Manages isolated per-household Kitchen instances backed by one shared OfferStore."""
 
@@ -84,6 +144,7 @@ class TenantManager:
         self._kitchens: OrderedDict[str, Kitchen] = OrderedDict()
         self.offer_store = OfferStore(offers_db or (tenants_dir / "offers.sqlite3"),
                                       offers_file=offers_file, auto_refresh=auto_refresh)
+        self.sessions = SessionRegistry(tenants_dir / "sessions.sqlite3")
 
     def resolve_token(self, candidate: str) -> str | None:
         for token, house in self.token_to_house.items():
@@ -116,6 +177,7 @@ class TenantManager:
                 k.close()
             self._kitchens.clear()
             self.offer_store.close()
+            self.sessions.close()
             if self.oauth_provider is not None:
                 self.oauth_provider.close()
 
@@ -243,15 +305,18 @@ def build_server(
             return default_kitchen
         raise KitchenError("unauthorized", "Kein Haushalt ausgewählt.")
 
-    def guarded(fn: Callable[..., dict[str, Any]]) -> Callable[..., dict[str, Any]]:
+    def guarded(fn: Callable[..., dict[str, Any]]) -> Callable[..., Any]:
         @functools.wraps(fn)
-        def wrapper(*args: Any, **kwargs: Any) -> dict[str, Any]:
-            try:
+        async def wrapper(*args: Any, **kwargs: Any) -> dict[str, Any]:
+            def _invoke() -> dict[str, Any]:
                 k = current()
                 result = fn(*args, **kwargs)
                 today = k.today()
                 result["today"] = f"{today.isoformat()} ({k.day_label(today).split('(')[-1].rstrip(')')})"
                 return result
+
+            try:
+                return await anyio.to_thread.run_sync(_invoke)
             except KitchenError as err:
                 payload = {"error": {"code": err.code, "message": err.message, "details": err.details},
                            "ask_user": err.ask_user, "next_actions": err.next_actions}
@@ -460,9 +525,9 @@ def build_server(
         default_meal_types: Annotated[list[str] | None, Field(description="Welche Mahlzeiten normalerweise geplant werden")] = None,
         stores_answered: Annotated[bool | None, Field(description="true, wenn der Nutzer keine Läden festlegen will")] = None,
     ) -> dict[str, Any]:
-        """Haushaltsprofil lesen oder ändern: 'Ich vertrage keine Laktose', 'Wir sind zu zweit', 'kein Aldi mehr',
-        'Ich will 150 g Protein am Tag', 'Ich mag keine Pilze', 'Budget 70 € pro Woche'. Ohne Argumente: Profil anzeigen.
-        Allergien und Ausschlüsse prüft der Server bei jedem Plan."""
+        """Haushaltsprofil ändern oder lesen: 'Ich vertrage keine Laktose', 'Wir sind zu zweit', 'kein Aldi mehr',
+        'Ich will 150 g Protein am Tag', 'Ich mag keine Pilze', 'Budget 70 € pro Woche'. Bei neuen Angaben direkt mit
+        den Änderungen aufrufen (nicht vorher leer lesen). Ohne Argumente: Profil anzeigen."""
         return current().manage_household({k: v for k, v in {
             "members": _dump(members), "restrictions": _dump(restrictions), "nutrition_targets": _dump(nutrition_targets),
             "stores": _dump(stores), "preferences": _dump(preferences), "weekly_budget_eur": weekly_budget_eur,
@@ -477,12 +542,14 @@ def build_server(
         min_protein_g_per_100g: float | None = None,
         max_price_eur: float | None = None,
         for_shopping_list: Annotated[bool, Field(description="Nur Angebote zu Posten auf der Einkaufsliste")] = False,
-        sort_by: Literal["protein_per_euro", "price", "protein", "expiry"] = "protein_per_euro",
+        sort_by: Literal["protein_per_euro", "discount", "price", "protein", "expiry"] = "protein_per_euro",
         limit: Annotated[int, Field(ge=1, le=50)] = 12,
+        respect_restrictions: Annotated[bool | None, Field(description="Allergien/Diät ausfiltern (Standard: true ohne query, sonst Warnung)")] = None,
     ) -> dict[str, Any]:
         """Durchsucht aktuelle Supermarkt-Angebote (Muskelmarkt, täglich aktualisiert): 'Was ist diese Woche günstig?',
-        'Proteinreiche Angebote bei Lidl'. Beim Planen fließen Angebote automatisch ein – dafür nicht nötig."""
-        return current().find_offers(query, stores, min_protein_g_per_100g, max_price_eur, for_shopping_list, sort_by, limit)
+        'Proteinreiche Angebote bei Lidl'. Berücksichtigt standardmäßig Allergien, Diät und gemiedene Läden und liefert
+        Rabatt-% sowie Protein pro Euro. Beim Planen fließen Angebote automatisch ein."""
+        return current().find_offers(query, stores, min_protein_g_per_100g, max_price_eur, for_shopping_list, sort_by, limit, respect_restrictions)
 
     @mcp.tool(annotations=read)
     @guarded
@@ -616,7 +683,7 @@ def build_http_app(
             revocation_options=RevocationOptions(enabled=True),
         )
         server = build_server(None, tenant_manager=manager, oauth_provider=oauth_provider, auth_settings=auth_settings)
-        app = _oauth_session_guard(server.streamable_http_app(host=host), oauth_provider)
+        app = _oauth_session_guard(server.streamable_http_app(host=host), oauth_provider, manager.sessions)
         return app, manager, None
     if token_to_house:
         single_default = set(token_to_house.values()) == {"default"} and tenants_dir is None
@@ -637,10 +704,8 @@ def build_http_app(
     return server.streamable_http_app(host=host), None, kitchen
 
 
-def _oauth_session_guard(app: Any, oauth_provider: KitchenOAuthProvider) -> Any:
+def _oauth_session_guard(app: Any, oauth_provider: KitchenOAuthProvider, sessions: SessionRegistry) -> Any:
     """Bind MCP session IDs to the OAuth subject that created them, blocking cross-user session reuse."""
-    session_owner: dict[str, str] = {}
-    session_lock = threading.Lock()
 
     async def guarded_app(scope, receive, send):  # type: ignore[no-untyped-def]
         if scope["type"] != "http" or scope.get("path") != "/mcp":
@@ -655,14 +720,13 @@ def _oauth_session_guard(app: Any, oauth_provider: KitchenOAuthProvider) -> Any:
                 subject = tok.subject
         req_sid = headers.get(b"mcp-session-id", b"").decode("latin1").strip()
         if req_sid and subject:
-            with session_lock:
-                owner = session_owner.get(req_sid)
-                if owner is not None and owner != subject:
-                    await send({"type": "http.response.start", "status": 403, "headers": [(b"content-type", b"application/json")]})
-                    await send({"type": "http.response.body", "body": b'{"error":"forbidden"}'})
-                    return
-                if scope.get("method") == "DELETE":
-                    session_owner.pop(req_sid, None)
+            owner = sessions.get(req_sid)
+            if owner is not None and owner != subject:
+                await send({"type": "http.response.start", "status": 403, "headers": [(b"content-type", b"application/json")]})
+                await send({"type": "http.response.body", "body": b'{"error":"forbidden"}'})
+                return
+            if scope.get("method") == "DELETE":
+                sessions.delete(req_sid)
 
         async def tracked_send(message):  # type: ignore[no-untyped-def]
             if subject and message["type"] == "http.response.start":
@@ -670,10 +734,7 @@ def _oauth_session_guard(app: Any, oauth_provider: KitchenOAuthProvider) -> Any:
                     if k.lower() == b"mcp-session-id":
                         sid = v.decode("latin1").strip()
                         if sid:
-                            with session_lock:
-                                if len(session_owner) >= 10000:
-                                    session_owner.pop(next(iter(session_owner)))
-                                session_owner[sid] = subject
+                            sessions.bind(sid, subject)
             await send(message)
 
         await app(scope, receive, tracked_send)
@@ -688,8 +749,7 @@ def _tenant_gate(app: Any, manager: TenantManager) -> Any:
     or as a URL path prefix `https://host/<token>/mcp` (for ChatGPT/claude.ai connectors).
     MCP session IDs are bound to the tenant that created them.
     """
-    session_owner: dict[str, str] = {}
-    session_lock = threading.Lock()
+    sessions = manager.sessions
 
     async def reject(send, status: int, code: str) -> None:  # type: ignore[no-untyped-def]
         body = json.dumps({"error": code}).encode()
@@ -726,13 +786,12 @@ def _tenant_gate(app: Any, manager: TenantManager) -> Any:
         # 3. Verify MCP session belongs to this tenant (and clean up on DELETE)
         req_sid = headers.get(b"mcp-session-id", b"").decode("latin1").strip()
         if req_sid:
-            with session_lock:
-                owner = session_owner.get(req_sid)
-                if owner is not None and owner != house:
-                    await reject(send, 403, "forbidden")
-                    return
-                if scope.get("method") == "DELETE":
-                    session_owner.pop(req_sid, None)
+            owner = sessions.get(req_sid)
+            if owner is not None and owner != house:
+                await reject(send, 403, "forbidden")
+                return
+            if scope.get("method") == "DELETE":
+                sessions.delete(req_sid)
 
         async def tracked_send(message):  # type: ignore[no-untyped-def]
             if message["type"] == "http.response.start":
@@ -740,13 +799,11 @@ def _tenant_gate(app: Any, manager: TenantManager) -> Any:
                     if k.lower() == b"mcp-session-id":
                         sid = v.decode("latin1").strip()
                         if sid:
-                            with session_lock:
-                                if len(session_owner) >= 10000:
-                                    session_owner.pop(next(iter(session_owner)))
-                                session_owner[sid] = house
+                            sessions.bind(sid, house)
             await send(message)
 
-        token_ctx = _active_kitchen.set(manager.get(house))
+        kitchen = await anyio.to_thread.run_sync(manager.get, house)
+        token_ctx = _active_kitchen.set(kitchen)
         try:
             await app(scope, receive, tracked_send)
         finally:

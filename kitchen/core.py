@@ -10,10 +10,10 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
-from .catalog import Catalog, load_seed, norm, parse_restriction
+from .catalog import Catalog, load_seed, norm, parse_restriction, violations
 from .db import (Clock, KitchenError, connect, jdumps, jloads, migrate,
                  new_id, prune_history, revert_event, utc_now)
-from .offers import OfferService, OfferStore
+from .offers import OfferService, OfferStore, offer_pack_in_base
 from .units import eur
 
 DEDUP_SECONDS = 120
@@ -250,10 +250,15 @@ class KitchenBase:
                                ask_user=[{"question": f"Welcher Laden ist mit „{name}“ gemeint?", "options": prefixed}])
         return " ".join(w[:1].upper() + w[1:] for w in name.strip().split())
 
-    # --- nutrition -------------------------------------------------------------------------------
+    # --- nutrition & offers ----------------------------------------------------------------------
     @staticmethod
-    def nutrients_for(ing: dict[str, Any], qty: float) -> dict[str, float] | None:
-        if ing.get("kcal") is None:
+    def nutrients_for(
+        ing: dict[str, Any],
+        qty: float,
+        offer_nutrition: dict[str, Any] | None = None,
+    ) -> dict[str, float] | None:
+        src = offer_nutrition if (offer_nutrition and offer_nutrition.get("kcal") is not None) else ing
+        if src.get("kcal") is None:
             return None
         base = ing["base_unit"]
         if base == "g":
@@ -265,7 +270,63 @@ class KitchenBase:
                 return None
             grams = qty * ing["g_per_piece"]
         factor = grams / 100
-        return {k: round((ing.get(k) or 0) * factor, 1) for k in ("kcal", "protein_g", "carbs_g", "fat_g")}
+        return {k: round((src.get(k) if src.get(k) is not None else (ing.get(k) or 0)) * factor, 1)
+                for k in ("kcal", "protein_g", "carbs_g", "fat_g")}
+
+    def offer_highlights(self, on: dt.date, stores: list[str] | None = None, limit: int = 8) -> list[dict[str, Any]]:
+        """Compact, restriction-compliant top offers in allowed stores (best deal per ingredient)."""
+        allowed, preferred = self.allowed_stores(stores)
+        pref_set = set(preferred)
+        restrictions = self.restrictions()
+        protein_goal = bool(self.conn.execute(
+            "SELECT 1 FROM nutrition_target WHERE nutrient = 'protein_g' AND daily_min IS NOT NULL").fetchone())
+        best_by_ing: dict[str, tuple[tuple[Any, ...], dict[str, Any]]] = {}
+        for o in self.offers.active_offers(on=on):
+            if not o["ingredient_id"] or not o["price_cents"]:
+                continue
+            if allowed and o["store"] not in allowed:
+                continue
+            ing = self.catalog.get(o["ingredient_id"])
+            if restrictions and violations(ing, restrictions):
+                continue
+            if not offer_pack_in_base(o, ing):
+                continue
+            protein = (o["nutrition"] or {}).get("protein_g")
+            per_euro = None
+            if protein and o["pack_amount"] and o["pack_unit"] in ("g", "ml"):
+                per_euro = round(protein * o["pack_amount"] / 100 / (o["price_cents"] / 100), 1)
+            disc = None
+            if o["regular_price_cents"] and o["regular_price_cents"] > o["price_cents"]:
+                disc = round(100 * (1 - o["price_cents"] / o["regular_price_cents"]))
+            is_pref = o["store"] in pref_set
+            rank = (
+                1 if is_pref else 0,
+                (per_euro or 0.0) if protein_goal else (disc or 0),
+                per_euro or 0.0,
+                disc or 0,
+                -(o["price_cents"] or 0),
+            )
+            prev = best_by_ing.get(ing["id"])
+            if prev is None or rank > prev[0]:
+                entry: dict[str, Any] = {
+                    "ingredient": ing["name"], "store": o["store"], "name": o["name"], "price": eur(o["price_cents"]),
+                }
+                if disc:
+                    entry["discount_pct"] = disc
+                if protein is not None:
+                    entry["protein_g_per_100g"] = protein
+                if per_euro is not None:
+                    entry["protein_per_euro_g"] = per_euro
+                best_by_ing[ing["id"]] = (rank, entry)
+        ranked = sorted(best_by_ing.values(), key=lambda pair: (-pair[0][0], -pair[0][1], -pair[0][2], pair[1]["ingredient"]))
+        return [entry for _, entry in ranked[:limit]]
+
+    def leftover_ingredient(self) -> str:
+        row = self.conn.execute("SELECT id FROM ingredient WHERE name = 'Reste'").fetchone()
+        if row:
+            return row["id"]
+        return self.catalog.create("Reste", {"base_unit": "pc", "allergens": [], "animal": None, "shelf_life_days": 3,
+                                             "storage": "fridge"}, "pc")["id"]
 
     # --- manage_household ---------------------------------------------------------------------
     def manage_household(self, args: dict[str, Any]) -> dict[str, Any]:

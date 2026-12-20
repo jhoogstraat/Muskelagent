@@ -28,6 +28,7 @@ class Option:
     label: str
     offer_id: str | None = None
     malus_cents: float = 0.0
+    regular_price_cents: float | None = None
 
 
 @dataclass
