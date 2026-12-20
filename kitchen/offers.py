@@ -9,8 +9,9 @@ import logging
 import re
 import sqlite3
 import threading
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 
 from .catalog import Catalog, norm, only_cuts as _only_cuts, variants
 from .db import connect, jdumps, jloads, utc_now
@@ -23,7 +24,7 @@ NOISE = {"xxl", "bio", "frische", "frisch", "frisches", "frischer", "fairtrade",
          "extra", "light", "classic", "bbq", "metzgerfrisch", "go", "regio"}
 GENERIC = {"steak", "hack", "hackfleisch", "hähnchen", "hühnchen", "schnitzel", "salat", "fleisch", "käse", "wurst", "fisch",
            "gemüse", "obst", "brot", "lachsschinken"}
-_SPLIT_RE = re.compile(r"\s(?:mit|in|im|ohne|zero|oder|aus|für|nach|vom|/)\s")
+_SPLIT_RE = re.compile(r"\s(?:mit|in|im|ohne|zero|oder|aus|für|nach|/)\s")
 
 OFFER_SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
@@ -35,6 +36,42 @@ CREATE TABLE IF NOT EXISTS offer_cache (
     storage_instructions TEXT, usage_hint TEXT, fetched_at TEXT NOT NULL
 );
 """
+
+
+@dataclass(frozen=True)
+class AdapterResult:
+    not_modified: bool = False
+    export: dict[str, Any] | None = None
+    etag: str | None = None
+    last_modified: str | None = None
+    bytes_transferred: int = 0
+
+
+class OfferAdapter(Protocol):
+    name: str
+
+    def fetch(self, *, etag: str | None = None, last_modified: str | None = None) -> AdapterResult: ...
+
+
+class MuskelMarktAdapter:
+    """Default offer adapter backed by muskelmarkt_extractor (gzip + conditional GET)."""
+
+    name = "muskelmarkt"
+
+    def fetch(self, *, etag: str | None = None, last_modified: str | None = None) -> AdapterResult:
+        import muskelmarkt_extractor as extractor
+        res = extractor.download_conditional(extractor.DEFAULT_URL, etag=etag, last_modified=last_modified)
+        if res.not_modified:
+            return AdapterResult(not_modified=True, etag=res.etag, last_modified=res.last_modified, bytes_transferred=0)
+        assert res.html is not None
+        export = extractor.extract_export(res.html, extractor.DEFAULT_URL)
+        return AdapterResult(
+            not_modified=False,
+            export=export,
+            etag=res.etag,
+            last_modified=res.last_modified,
+            bytes_transferred=res.bytes_transferred,
+        )
 
 
 def _cents(eur: float | None) -> int | None:
@@ -57,9 +94,10 @@ def _has_known_affix(prefix: str, known: set[str]) -> bool:
 
 
 def import_export(conn: sqlite3.Connection, export: dict[str, Any], *,
+                  source: str = "muskelmarkt",
                   etag: str | None = None, last_modified: str | None = None,
                   content_hash: str | None = None) -> int:
-    """Replace the Muskelmarkt part of the cache with a fresh export."""
+    """Replace one adapter's slice of the cache with a fresh export."""
     fetched = export.get("retrieved_at") or utc_now()
     rows = []
     for offer in export.get("offers", []):
@@ -76,7 +114,7 @@ def import_export(conn: sqlite3.Connection, export: dict[str, Any], *,
         period = offer.get("offer_period") or {}
         nutr = {k: v for k, v in (offer.get("nutrition_per_100g") or {}).items() if v is not None}
         rows.append((
-            f"muskelmarkt:{offer['id']}", "muskelmarkt", offer["supermarket"], offer["name"], current,
+            f"{source}:{offer['id']}", source, offer["supermarket"], offer["name"], current,
             _cents(price.get("regular_eur")), unit_cents, unit_price.get("unit"),
             size[0] if size else None, size[1] if size else None,
             period.get("starts_at"), period.get("ends_at"), jdumps(nutr) if nutr else "{}",
@@ -86,7 +124,7 @@ def import_export(conn: sqlite3.Connection, export: dict[str, Any], *,
         ))
     conn.execute("BEGIN IMMEDIATE")
     try:
-        conn.execute("DELETE FROM offer_cache WHERE source = 'muskelmarkt'")
+        conn.execute("DELETE FROM offer_cache WHERE source = ?", (source,))
         conn.executemany(
             "INSERT OR REPLACE INTO offer_cache (id, source, store, name, price_cents, regular_price_cents, unit_price_cents, "
             "unit_price_unit, pack_amount, pack_unit, valid_from, valid_until, nutrition, categories, can_stock_up, "
@@ -95,11 +133,17 @@ def import_export(conn: sqlite3.Connection, export: dict[str, Any], *,
         )
         conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('offers_fetched_at', ?)", (fetched,))
         if etag is not None:
-            conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('offers_etag', ?)", (etag,))
+            conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", (f"offers_etag:{source}", etag))
+            if source == "muskelmarkt":
+                conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('offers_etag', ?)", (etag,))
         if last_modified is not None:
-            conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('offers_last_modified', ?)", (last_modified,))
+            conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", (f"offers_last_modified:{source}", last_modified))
+            if source == "muskelmarkt":
+                conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('offers_last_modified', ?)", (last_modified,))
         if content_hash is not None:
-            conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('offers_hash', ?)", (content_hash,))
+            conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", (f"offers_hash:{source}", content_hash))
+            if source == "muskelmarkt":
+                conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('offers_hash', ?)", (content_hash,))
         conn.execute("COMMIT")
     except Exception:
         conn.execute("ROLLBACK")
@@ -107,11 +151,82 @@ def import_export(conn: sqlite3.Connection, export: dict[str, Any], *,
     return len(rows)
 
 
+def _build_term_index(raw_terms: list[tuple[str, str]]) -> tuple[dict[str, str], list[tuple[str, str]], set[str]]:
+    exact_single: dict[str, str] = {}
+    multi_terms: list[tuple[str, str]] = []
+    known: set[str] = set()
+    for t, key in raw_terms:
+        if len(t) >= 4:
+            known.add(t)
+        if len(t) < 2 or t in GENERIC:
+            continue
+        if " " in t:
+            multi_terms.append((t, key))
+        else:
+            exact_single[t] = key
+    for t, key in raw_terms:
+        if " " in t or len(t) < 4 or t in GENERIC:
+            continue
+        for form in variants(t)[1:]:
+            if len(form) >= 4 and form not in GENERIC and form not in exact_single:
+                exact_single[form] = key
+    return exact_single, multi_terms, known
+
+
+def _match_offer_name(
+    offer_name: str,
+    exact_single: dict[str, str],
+    multi_terms: list[tuple[str, str]],
+    known: set[str],
+    is_animal: Any,
+) -> str | None:
+    title = offer_name.casefold().split(", ")[0]
+    title = _SPLIT_RE.split(f" {title} ")[0]
+    words = [w for w in norm(title).split() if w not in NOISE and not any(ch.isdigit() for ch in w)]
+    if not words:
+        return None
+    text = " ".join(words)
+    vegan = any(w.startswith(("vegan", "pflanzlich", "veggie", "plant")) for w in words)
+    best: tuple[float, str] | None = None
+
+    def consider(score: float, key: str) -> None:
+        nonlocal best
+        if best is not None and score <= best[0]:
+            return
+        if vegan and is_animal(key):
+            return
+        best = (score, key)
+
+    for term, key in multi_terms:
+        if term in text:
+            consider(200 + len(term) + (len(words) - 1) * 0.5, key)
+
+    for position, word in enumerate(words):
+        pos_bonus = position * 0.5
+        for form in variants(word):
+            key = exact_single.get(form)
+            if key is not None:
+                consider(200 + len(form) + pos_bonus, key)
+            n = len(form)
+            if n >= 6:
+                for i in range(2, n - 3):
+                    tid = exact_single.get(form[i:])
+                    if tid is not None and not _has_known_affix(form[:i], known):
+                        consider(100 + (n - i) + pos_bonus, tid)
+            if n >= 5:
+                for j in range(4, n):
+                    tid = exact_single.get(form[:j])
+                    if tid is not None and _only_cuts(form[j:]):
+                        consider(150 + j + pos_bonus, tid)
+    return best[1] if best else None
+
+
 class OfferStore:
-    """Shared offer database + in-memory cache + single background MuskelMarkt refresher."""
+    """Shared offer database + in-memory cache + pluggable multi-source refresher + shared builtin mapping."""
 
     def __init__(self, db_path: Path, *, conn: sqlite3.Connection | None = None,
-                 offers_file: Path | None = None, auto_refresh: bool = True) -> None:
+                 offers_file: Path | None = None, auto_refresh: bool = True,
+                 adapters: list[OfferAdapter] | None = None) -> None:
         self.db_path = db_path
         self._owns_conn = conn is None
         self.conn = conn if conn is not None else connect(db_path)
@@ -119,10 +234,13 @@ class OfferStore:
             self.conn.executescript(OFFER_SCHEMA)
         self.offers_file = offers_file
         self.auto_refresh = auto_refresh
+        self.adapters: list[OfferAdapter] = list(adapters) if adapters is not None else [MuskelMarktAdapter()]
         self._lock = threading.RLock()
         self._refreshing = False
         self._cache: list[dict[str, Any]] | None = None
         self._chains: list[str] | None = None
+        self._builtin_map: dict[str, str] | None = None
+        self._builtin_map_stamp: int = -1
         self._fetched_str: str | None = None
         self._fetched_dt: dt.datetime | None = None
         self._stamp: int = 0
@@ -159,6 +277,8 @@ class OfferStore:
     def _invalidate(self) -> None:
         self._cache = None
         self._chains = None
+        self._builtin_map = None
+        self._builtin_map_stamp = -1
         self._stamp += 1
         self._sync_fetched()
 
@@ -177,54 +297,98 @@ class OfferStore:
             last_modified = self._meta("offers_last_modified")
         threading.Thread(target=self._refresh, args=(etag, last_modified), name="offer-refresh", daemon=True).start()
 
-    def _refresh(self, etag: str | None, last_modified: str | None) -> None:
+    def _refresh(self, etag: str | None = None, last_modified: str | None = None) -> None:
+        errors: list[str] = []
+        changed_any = False
         try:
-            import muskelmarkt_extractor as extractor
-            res = extractor.download_conditional(extractor.DEFAULT_URL, etag=etag, last_modified=last_modified)
             own = connect(self.db_path)
             try:
-                if res.not_modified:
-                    now_str = utc_now()
-                    own.execute("BEGIN IMMEDIATE")
-                    own.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('offers_fetched_at', ?)", (now_str,))
-                    own.execute("COMMIT")
-                    with self._lock:
-                        self._fetched_str = now_str
-                        self._fetched_dt = _parse_iso(now_str)
-                    log.info("offers unchanged (304 Not Modified, 0 bytes)")
-                    self.last_error = None
-                else:
-                    assert res.html is not None
-                    export = extractor.extract_export(res.html, extractor.DEFAULT_URL)
+                for adapter in self.adapters:
+                    src = adapter.name
+                    a_etag = etag if (src == "muskelmarkt" and etag is not None) else (
+                        (own.execute("SELECT value FROM meta WHERE key = ?", (f"offers_etag:{src}",)).fetchone() or [None])[0]
+                        or (etag if src == "muskelmarkt" else None)
+                    )
+                    a_lm = last_modified if (src == "muskelmarkt" and last_modified is not None) else (
+                        (own.execute("SELECT value FROM meta WHERE key = ?", (f"offers_last_modified:{src}",)).fetchone() or [None])[0]
+                        or (last_modified if src == "muskelmarkt" else None)
+                    )
+                    try:
+                        res = adapter.fetch(etag=a_etag, last_modified=a_lm)
+                    except Exception as exc:
+                        err = f"{src}: {type(exc).__name__}: {exc}"
+                        errors.append(err)
+                        log.warning("offer refresh failed (%s)", err)
+                        continue
+                    if res.not_modified:
+                        now_str = utc_now()
+                        own.execute("BEGIN IMMEDIATE")
+                        own.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('offers_fetched_at', ?)", (now_str,))
+                        own.execute("COMMIT")
+                        with self._lock:
+                            self._fetched_str = now_str
+                            self._fetched_dt = _parse_iso(now_str)
+                        log.info("offers unchanged for %s (304 Not Modified, 0 bytes)", src)
+                        continue
+                    export = res.export or {}
                     if not export.get("offers"):
-                        self.last_error = "MuskelMarkt lieferte 0 Angebote (Seitenstruktur evtl. geändert)."
-                        log.warning("offer refresh returned 0 offers")
-                    else:
-                        digest = hashlib.sha256(jdumps(export["offers"]).encode()).hexdigest()
+                        errors.append(f"{src}: 0 Angebote (Seitenstruktur evtl. geändert).")
+                        log.warning("offer refresh returned 0 offers for %s", src)
+                        continue
+                    digest = hashlib.sha256(jdumps(export["offers"]).encode()).hexdigest()
+                    prev_row = own.execute("SELECT value FROM meta WHERE key = ?", (f"offers_hash:{src}",)).fetchone()
+                    if prev_row is None and src == "muskelmarkt":
                         prev_row = own.execute("SELECT value FROM meta WHERE key = 'offers_hash'").fetchone()
-                        if prev_row and prev_row[0] == digest:
-                            now_str = utc_now()
-                            own.execute("BEGIN IMMEDIATE")
-                            own.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('offers_fetched_at', ?)", (now_str,))
-                            own.execute("COMMIT")
-                            with self._lock:
-                                self._fetched_str = now_str
-                                self._fetched_dt = _parse_iso(now_str)
-                            log.info("offers unchanged (hash match, skipped DB rewrite)")
-                        else:
-                            count = import_export(own, export, etag=res.etag, last_modified=res.last_modified, content_hash=digest)
-                            with self._lock:
-                                self._invalidate()
-                            log.info("offers refreshed: %s (%s bytes)", count, res.bytes_transferred)
-                        self.last_error = None
+                    if prev_row and prev_row[0] == digest:
+                        now_str = utc_now()
+                        own.execute("BEGIN IMMEDIATE")
+                        own.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('offers_fetched_at', ?)", (now_str,))
+                        own.execute("COMMIT")
+                        with self._lock:
+                            self._fetched_str = now_str
+                            self._fetched_dt = _parse_iso(now_str)
+                        log.info("offers unchanged for %s (hash match, skipped DB rewrite)", src)
+                    else:
+                        count = import_export(own, export, source=src, etag=res.etag, last_modified=res.last_modified, content_hash=digest)
+                        changed_any = True
+                        log.info("offers refreshed for %s: %s (%s bytes)", src, count, res.bytes_transferred)
             finally:
                 own.close()
+            if changed_any:
+                with self._lock:
+                    self._invalidate()
+            self.last_error = "; ".join(errors) if errors else None
         except Exception as exc:
             self.last_error = f"{type(exc).__name__}: {exc}"
             log.warning("offer refresh failed: %s", self.last_error)
         finally:
             with self._lock:
                 self._refreshing = False
+
+    def builtin_mappings(self) -> tuple[int, dict[str, str]]:
+        """Shared offer_id -> normalized builtin ingredient name mapping, computed once across all tenants."""
+        stamp, offers = self.all_offers()
+        with self._lock:
+            if self._builtin_map is not None and self._builtin_map_stamp == stamp:
+                return stamp, self._builtin_map
+        from .catalog_seed import SEED
+        raw_terms: list[tuple[str, str]] = []
+        animal_by_name: dict[str, Any] = {}
+        for item in SEED:
+            cname = norm(item["name"])
+            animal_by_name[cname] = item.get("animal")
+            for label in (item["name"], *(item.get("synonyms") or ())):
+                raw_terms.append((norm(label), cname))
+        exact_single, multi_terms, known = _build_term_index(raw_terms)
+        mapping: dict[str, str] = {}
+        for offer in offers:
+            matched = _match_offer_name(offer["name"], exact_single, multi_terms, known, animal_by_name.get)
+            if matched:
+                mapping[offer["id"]] = matched
+        with self._lock:
+            self._builtin_map = mapping
+            self._builtin_map_stamp = stamp
+            return stamp, mapping
 
     def all_offers(self) -> tuple[int, list[dict[str, Any]]]:
         """Return (stamp, cached pre-parsed offer dicts)."""
@@ -284,7 +448,7 @@ class OfferService:
     def chains(self) -> list[str]:
         return self.store.chains()
 
-    # --- matching (O(L) dict lookups per word) -------------------------------------------
+    # --- matching (reuses shared builtin map; only runs matcher for custom tenant ingredients) ---
     def _ensure_mapped(self) -> tuple[list[dict[str, Any]], dict[str, list[dict[str, Any]]]]:
         offer_stamp, offers = self.store.all_offers()
         cat_stamp = self.catalog.stamp()
@@ -292,24 +456,22 @@ class OfferService:
         if self._mapped_offers is not None and self._by_ing is not None and stamp == self._map_stamp:
             return self._mapped_offers, self._by_ing
 
-        raw_terms = self.catalog.terms()
-        exact_single: dict[str, str] = {}
-        multi_terms: list[tuple[str, str]] = []
-        known: set[str] = set()
-        for t, ing_id in raw_terms:
-            if len(t) >= 4:
-                known.add(t)
-            if len(t) < 2 or t in GENERIC:
-                continue
-            if " " in t:
-                multi_terms.append((t, ing_id))
-            else:
-                exact_single[t] = ing_id
+        _, builtin_map = self.store.builtin_mappings()
+        exact_by_norm = self.catalog.exact_map()
+        custom_terms = self.catalog.custom_terms()
+        if custom_terms:
+            exact_single, multi_terms, known = _build_term_index(self.catalog.terms())
+        else:
+            exact_single, multi_terms, known = {}, [], set()
 
         mapped_offers: list[dict[str, Any]] = []
         by_ing: dict[str, list[dict[str, Any]]] = {}
+        is_animal = lambda iid: bool(self.catalog.get(iid).get("animal"))  # noqa: E731
         for offer in offers:
-            ing_id = self._match_offer(offer["name"], exact_single, multi_terms, known)
+            cname = builtin_map.get(offer["id"])
+            ing_id = exact_by_norm.get(cname) if cname else None
+            if ing_id is None and custom_terms:
+                ing_id = _match_offer_name(offer["name"], exact_single, multi_terms, known, is_animal)
             item = dict(offer)
             item["ingredient_id"] = ing_id
             mapped_offers.append(item)
@@ -320,50 +482,6 @@ class OfferService:
         self._by_day.clear()
         self._map_stamp = stamp
         return mapped_offers, by_ing
-
-    def _match_offer(self, offer_name: str, exact_single: dict[str, str], multi_terms: list[tuple[str, str]],
-                     known: set[str]) -> str | None:
-        title = offer_name.casefold().split(", ")[0]
-        title = _SPLIT_RE.split(f" {title} ")[0]
-        words = [w for w in norm(title).split() if w not in NOISE and not any(ch.isdigit() for ch in w)]
-        if not words:
-            return None
-        text = " ".join(words)
-        vegan = any(w.startswith(("vegan", "pflanzlich", "veggie", "plant")) for w in words)
-        best: tuple[float, str] | None = None
-
-        def consider(score: float, ing_id: str) -> None:
-            nonlocal best
-            if best is not None and score <= best[0]:
-                return
-            if vegan and self.catalog.get(ing_id).get("animal"):
-                return
-            best = (score, ing_id)
-
-        for term, ing_id in multi_terms:
-            if term in text:
-                consider(200 + len(term) + (len(words) - 1) * 0.5, ing_id)
-
-        for position, word in enumerate(words):
-            pos_bonus = position * 0.5
-            for form in variants(word):
-                ing_id = exact_single.get(form)
-                if ing_id is not None:
-                    consider(200 + len(form) + pos_bonus, ing_id)
-                n = len(form)
-                if n >= 6:
-                    # Suffix match: form = prefix (len>=2) + term (len>=4)
-                    for i in range(2, n - 3):
-                        tid = exact_single.get(form[i:])
-                        if tid is not None and not _has_known_affix(form[:i], known):
-                            consider(100 + (n - i) + pos_bonus, tid)
-                if n >= 5:
-                    # Prefix + cut-word match: form = term (len>=4) + cuts
-                    for j in range(4, n):
-                        tid = exact_single.get(form[:j])
-                        if tid is not None and _only_cuts(form[j:]):
-                            consider(150 + j + pos_bonus, tid)
-        return best[1] if best else None
 
     def active_offers(self, on: dt.date | None = None, at: dt.datetime | None = None) -> list[dict[str, Any]]:
         offers, _ = self._ensure_mapped()
@@ -403,6 +521,9 @@ def offer_pack_in_base(offer: dict[str, Any], ing: dict[str, Any]) -> float | No
     """Offer pack size expressed in the ingredient's base unit."""
     amount, unit = offer.get("pack_amount"), offer.get("pack_unit")
     if not amount:
+        unit_price_unit = (offer.get("unit_price_unit") or "").casefold()
+        if ing.get("g_per_piece") and unit_price_unit in ("", "stück", "stk", "st"):
+            return 1.0 if ing["base_unit"] == "pc" else float(ing["g_per_piece"])
         return None
     base = ing["base_unit"]
     if unit == base:

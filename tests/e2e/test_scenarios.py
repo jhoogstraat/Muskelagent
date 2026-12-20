@@ -1004,3 +1004,188 @@ def test_oauth21_public_and_invite_multitenancy(tmp_path):
     assert (tmp_path / "households" / "auth.sqlite3").exists()
     assert (tmp_path / "households" / "alice.sqlite3").exists()
     assert (tmp_path / "households" / "bob.sqlite3").exists()
+
+
+def test_offer_matching_restrictions_and_discounts(db):
+    """Expanded offer matching, single-piece produce packs, restriction filtering, store prefs, and discount sorting."""
+    async def scenario():
+        async with kitchen(db, "2026-07-30") as k:
+            await k.call("manage_household",
+                         members=[{"name": "Alex"}],
+                         restrictions=[{"kind": "intolerance", "value": "Laktose"}],
+                         stores=[{"name": "Lidl", "stance": "preferred"}, {"name": "Rewe", "stance": "avoid"}])
+            # Browsing without query filters out lactose offers and avoided stores
+            browsed = await k.call("find_offers", sort_by="discount", limit=20)
+            assert browsed["data"]["offers"]
+            assert browsed["data"]["filtered_by_restrictions"] > 0
+            assert all(o["store"] != "Rewe" for o in browsed["data"]["offers"])
+            discounts = [o["discount_pct"] for o in browsed["data"]["offers"] if o.get("discount_pct") is not None]
+            assert discounts == sorted(discounts, reverse=True)
+            assert any(o.get("preferred_store") for o in browsed["data"]["offers"] if o["store"] == "Lidl")
+
+            # Explicit query for a restricted item still returns it with a restriction_warning
+            skyr = await k.call("find_offers", query="Skyr", stores=["Penny"])
+            assert skyr["data"]["offers"] and skyr["data"]["offers"][0].get("restriction_warning")
+
+            # Newly matched staples & single-piece produce packs
+            for query, expected_ing in [("Pistazien", "Pistazien"), ("Schafkäse", "Feta"), ("Beerenmix", "TK-Beeren"),
+                                        ("Patros", "Feta"), ("Avocado", "Avocado")]:
+                res = await k.call("find_offers", query=query, respect_restrictions=False)
+                matched = [o for o in res["data"]["offers"] if o.get("matches_ingredient") == expected_ing]
+                assert matched, f"{query} should match {expected_ing}"
+                assert matched[0]["pack"], f"{query} should have a usable pack size"
+    run(scenario())
+
+
+def test_planning_context_savings_and_synergy(db):
+    """Status and open-slot plans surface restriction-safe offers & pantry context; plans track savings and share ingredients."""
+    async def scenario():
+        async with kitchen(db, MONDAY) as k:
+            await k.call("manage_household",
+                         members=[{"name": "Alex"}],
+                         restrictions=[{"kind": "intolerance", "value": "Laktose"}],
+                         stores=[{"name": "Lidl", "stance": "preferred"}],
+                         nutrition_targets=[{"nutrient": "Protein", "daily_min": 140}])
+            await k.call("update_pantry", items=[{"name": "300 g Spinat", "best_before": "2026-07-29"}])
+
+            status = await k.call("get_kitchen_status")
+            top = status["data"]["offers"]["top_offers"]
+            assert top and all(o["store"] == "Lidl" for o in top)
+            assert all(o["ingredient"] not in {"Milch", "Magerquark", "Mozzarella", "Skyr"} for o in top)
+
+            # Empty plan_meals delivers rich planning_context in one call
+            draft = await k.call("plan_meals", days=2)
+            ctx = draft["data"].get("planning_context")
+            assert ctx and ctx["top_offers"] and ctx["pantry_expiring"]
+            assert any("Spinat" in e["item"] for e in ctx["pantry_expiring"])
+            assert "intolerance: lactose" in ctx["restrictions"]
+
+            # find_recipes also surfaces top_offers when no saved recipes match
+            rec_hints = (await k.call("find_recipes", query="Curry"))["data"]["hints"]
+            assert rec_hints["top_offers"]
+
+            # Offer savings are computed and surfaced on proposals using deals
+            big = {"name": "Lidl-Hähnchenpfanne", "servings": 6,
+                   "ingredients": ["1500 g Hähnchenbrust", "1000 g Nudeln", "200 g Spinat"]}
+            deal_plan = await k.call("plan_meals", days=1, servings=6, meals=[{"recipe": big}])
+            assert deal_plan["data"]["totals"]["offers_used"] >= 2
+            assert deal_plan["data"]["totals"].get("offer_savings_cents", 0) > 0
+            assert "Spart" in deal_plan["summary"]
+
+            # Auto-planner favors recipes that share ingredients with already-planned meals
+            await k.call("save_recipe", recipe={"name": "Kokos-Linsen", "servings": 1,
+                                                "ingredients": ["100 g Rote Linsen", "200 ml Kokosmilch", "100 g Reis"]})
+            await k.call("save_recipe", recipe={"name": "Kartoffel-Eintopf", "servings": 1,
+                                                "ingredients": ["300 g Kartoffeln", "200 g Karotten", "100 g Erbsen TK"]})
+            paired = await k.call("plan_meals", days=3, meals=[{"recipe": CURRY}])
+            assert "Kokos-Linsen" in [m["recipe"] for m in paired["data"]["meals"]]
+            assert "Kartoffel-Eintopf" not in [m["recipe"] for m in paired["data"]["meals"]]
+    run(scenario())
+
+
+def test_culinary_substitutes_and_leftover_next_action(db):
+    """Missing items get real culinary, restriction-safe substitutes; leftovers suggest a concrete upcoming slot."""
+    async def scenario():
+        async with kitchen(db, MONDAY, hour=18) as k:
+            await k.call("manage_household",
+                         restrictions=[{"kind": "intolerance", "value": "Laktose"}],
+                         stores=[{"name": "Lidl"}])
+            # Add Avocado & Brokkoli to pantry to prove they are NOT suggested for missing Zwiebel
+            await k.call("update_pantry", items=[{"name": "2 Avocados"}, {"name": "400 g Brokkoli"}])
+            draft = await k.call("plan_meals", days=2, meals=[{"recipe": CURRY}, {"recipe": OMELETT}])
+            await k.call("confirm_plan", proposal_id=draft["data"]["proposal_id"])
+            bought = await k.call("record_purchase", missing=["Zwiebel"], rest_of_list_bought=True)
+            subs = bought["ask_user"][0]["substitutes"]
+            assert subs and all("Avocado" not in s and "Brokkoli" not in s for s in subs), subs
+            assert any("Zwiebel" in s or "Lauch" in s or "Knoblauch" in s for s in subs), subs
+
+            # Cooking with leftovers suggests replacing the next planned slot concretely
+            cooked = await k.call("record_cooking", recipe="Hähnchen-Curry", servings_cooked=2, leftover_servings=1)
+            rev_action = next(a for a in cooked["next_actions"] if a["tool"] == "revise_plan")
+            assert rev_action.get("args", {}).get("replace_meals")[0]["recipe"] == "Reste"
+    run(scenario())
+
+
+def test_pluggable_offer_adapters_offer_nutrition_and_durable_sessions(tmp_path):
+    """Multi-source OfferAdapter, shared builtin mapping cache, offer-backed nutrition, composition, and durable sessions."""
+    import os
+    sys.path.insert(0, str(ROOT))
+    from kitchen.offers import AdapterResult, OfferStore
+    from kitchen.server import SessionRegistry
+    from kitchen.status import Kitchen
+
+    class FakeSecondAdapter:
+        name = "partner_feed"
+
+        def fetch(self, *, etag=None, last_modified=None):
+            return AdapterResult(
+                export={
+                    "retrieved_at": "2026-07-27T08:00:00Z",
+                    "offers": [{
+                        "id": "pf-1",
+                        "supermarket": "Lidl",
+                        "name": "200g Extra-Protein Tofu",
+                        "price": {"current_eur": 1.29, "regular_eur": 1.99},
+                        "offer_period": {"starts_at": "2026-07-26T00:00:00Z", "ends_at": "2026-08-02T00:00:00Z"},
+                        "nutrition_per_100g": {"kcal": 180.0, "protein_g": 28.0, "carbs_g": 2.0, "fat_g": 7.0},
+                        "agent_features": {"categories": ["Vegane Alternativen"]},
+                    }],
+                },
+                etag='"pf-v1"',
+                bytes_transferred=200,
+            )
+
+    old_today = os.environ.get("KITCHEN_TODAY")
+    os.environ["KITCHEN_TODAY"] = MONDAY
+    try:
+        store = OfferStore(tmp_path / "offers.sqlite3", offers_file=FIXTURE, auto_refresh=False,
+                           adapters=[FakeSecondAdapter()])
+        store._refresh()
+        assert store.last_error is None
+        _, all_offers = store.all_offers()
+        sources = {o["source"] for o in all_offers}
+        assert sources == {"muskelmarkt", "partner_feed"}
+
+        # Shared builtin mapping is computed once and reused across tenants
+        stamp1, map1 = store.builtin_mappings()
+        stamp2, map2 = store.builtin_mappings()
+        assert stamp1 == stamp2 and map1 is map2 and map1["partner_feed:pf-1"] == "tofu"
+
+        # Kitchen is a thin composition facade (not a mixin hierarchy)
+        k = Kitchen(tmp_path / "house.sqlite3", offer_store=store)
+        try:
+            assert Kitchen.__mro__ == (Kitchen, object)
+            k.manage_household({"stores": [{"name": "Lidl"}]})
+            # Offer-backed nutrition (28g protein/100g vs catalog 13g/100g) flows into meal plan
+            plan = k.plan_meals({"days": 1, "meals": [{"recipe": {
+                "name": "Tofu-Pfanne", "servings": 1, "ingredients": ["200 g Tofu"]
+            }}]})
+            assert plan["data"]["meals"][0]["per_serving"]["protein_g"] == 56.0
+            assert "Produktangaben aus Angeboten" in plan["data"]["nutrition"]["source"]
+
+            # Joint optimizer prefers lower-cost basket when swapping auto-filled meals under budget
+            k.save_recipe(LACHS)
+            k.save_recipe(PASTA)
+            k.save_recipe(OMELETT)
+            tight = k.plan_meals({"days": 2, "budget_eur": 8})
+            chosen = {m["recipe"] for m in tight["data"]["meals"]}
+            assert "Ofenlachs mit Kartoffeln" not in chosen
+        finally:
+            k.close()
+        store.close()
+
+        # Durable SessionRegistry persists across restarts
+        sess_db = tmp_path / "sessions.sqlite3"
+        reg1 = SessionRegistry(sess_db)
+        reg1.bind("sid-abc", "alice")
+        reg1.close()
+        reg2 = SessionRegistry(sess_db)
+        assert reg2.get("sid-abc") == "alice"
+        reg2.delete("sid-abc")
+        assert reg2.get("sid-abc") is None
+        reg2.close()
+    finally:
+        if old_today is None:
+            os.environ.pop("KITCHEN_TODAY", None)
+        else:
+            os.environ["KITCHEN_TODAY"] = old_today
