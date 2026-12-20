@@ -293,7 +293,7 @@ class Catalog:
         return (inner[1], []) if inner else (None, [])
 
     def resolve(self, name: str, *, create: bool = True, details: dict[str, Any] | None = None,
-                kind_hint: str | None = None) -> dict[str, Any]:
+                kind_hint: str | None = None) -> Mapping[str, Any]:
         found, options = self.candidates(name)
         if found:
             ing = self.get(found)
@@ -311,7 +311,7 @@ class Catalog:
             raise KitchenError("not_found", f"Zutat „{name}“ ist unbekannt.", {"input": name})
         return self.create(name, details or {}, kind_hint)
 
-    def create(self, name: str, details: dict[str, Any], kind_hint: str | None) -> dict[str, Any]:
+    def create(self, name: str, details: dict[str, Any], kind_hint: str | None) -> Mapping[str, Any]:
         clean = " ".join(name.strip().split())
         clean = clean[0].upper() + clean[1:]
         if details.get("non_food"):
@@ -339,7 +339,7 @@ class Catalog:
         self.invalidate()
         return self.get(ing_id)
 
-    def _create_supply(self, name: str, details: dict[str, Any]) -> dict[str, Any]:
+    def _create_supply(self, name: str, details: dict[str, Any]) -> Mapping[str, Any]:
         now, ing_id = utc_now(), new_id("ing")
         self.conn.execute(
             "INSERT INTO ingredient (id, name, synonyms, category, section, base_unit, pack_qty, storage, allergens, price_cents, "
@@ -351,7 +351,7 @@ class Catalog:
         self.invalidate()
         return self.get(ing_id)
 
-    def _fill_unknown(self, ing: dict[str, Any], details: dict[str, Any]) -> None:
+    def _fill_unknown(self, ing: Mapping[str, Any], details: dict[str, Any]) -> None:
         """Agent-provided facts fill gaps of non-builtin ingredients; builtin values stay."""
         updates: dict[str, Any] = {}
         for key in ("category", "g_per_piece", "density_g_per_ml", "shelf_life_days", "animal",
@@ -392,7 +392,7 @@ def parse_restriction(kind: str, value: str) -> tuple[str, str]:
     return (kind, v) if kind in ("allergy", "intolerance") else ("exclude", v)
 
 
-def violations(ing: dict[str, Any], restrictions: list[dict[str, Any]]) -> list[str]:
+def violations(ing: Mapping[str, Any], restrictions: list[dict[str, Any]]) -> list[str]:
     if ing.get("is_supply"):
         return []
     reasons = []
@@ -419,5 +419,5 @@ def violations(ing: dict[str, Any], restrictions: list[dict[str, Any]]) -> list[
     return reasons
 
 
-def unknown_details(ing: dict[str, Any], restrictions: list[dict[str, Any]]) -> bool:
+def unknown_details(ing: Mapping[str, Any], restrictions: list[dict[str, Any]]) -> bool:
     return bool(restrictions) and not ing["is_builtin"] and not ing["details_known"] and not ing.get("is_supply")

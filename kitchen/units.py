@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 import re
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Mapping
 
 from .db import KitchenError
 
@@ -127,7 +127,7 @@ def parse_item(text: str, qty: float | None = None, unit: str | None = None) -> 
     return Amount(name=name, value=value, kind=kind, raw=raw_text)
 
 
-def to_base(value: float, kind: str, ing: dict[str, Any]) -> tuple[float, bool]:
+def to_base(value: float, kind: str, ing: Mapping[str, Any]) -> tuple[float, bool]:
     """Convert a parsed amount into the ingredient's base unit. Returns (qty, is_approximate)."""
     base = ing["base_unit"]
     gpp, density, pack = ing.get("g_per_piece"), ing.get("density_g_per_ml"), ing.get("pack_qty")

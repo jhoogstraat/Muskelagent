@@ -8,7 +8,7 @@ import re
 import threading
 import time
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Mapping
 
 from .catalog import Catalog, load_seed, norm, parse_restriction, violations
 from .db import (Clock, KitchenError, connect, jdumps, jloads, migrate,
@@ -253,9 +253,9 @@ class KitchenBase:
     # --- nutrition & offers ----------------------------------------------------------------------
     @staticmethod
     def nutrients_for(
-        ing: dict[str, Any],
+        ing: Mapping[str, Any],
         qty: float,
-        offer_nutrition: dict[str, Any] | None = None,
+        offer_nutrition: Mapping[str, Any] | None = None,
     ) -> dict[str, float] | None:
         src = offer_nutrition if (offer_nutrition and offer_nutrition.get("kcal") is not None) else ing
         if src.get("kcal") is None:
@@ -270,8 +270,13 @@ class KitchenBase:
                 return None
             grams = qty * ing["g_per_piece"]
         factor = grams / 100
-        return {k: round((src.get(k) if src.get(k) is not None else (ing.get(k) or 0)) * factor, 1)
-                for k in ("kcal", "protein_g", "carbs_g", "fat_g")}
+        out: dict[str, float] = {}
+        for k in ("kcal", "protein_g", "carbs_g", "fat_g"):
+            val = src.get(k)
+            if val is None:
+                val = ing.get(k)
+            out[k] = round((0.0 if val is None else float(val)) * factor, 1)
+        return out
 
     def offer_highlights(self, on: dt.date, stores: list[str] | None = None, limit: int = 8) -> list[dict[str, Any]]:
         """Compact, restriction-compliant top offers in allowed stores (best deal per ingredient)."""

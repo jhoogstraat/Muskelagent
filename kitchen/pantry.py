@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import datetime as dt
-from typing import Any, Callable
+from typing import Any, Callable, Mapping
 
 from .catalog import STORAGE_WORDS, norm
 from .core import KitchenBase, action, envelope
@@ -24,7 +24,7 @@ class PantryService:
         self.supplies = supplies
         self.sync_restock = sync_restock
 
-    def location(self, value: str | None, ing: dict[str, Any] | None = None) -> str:
+    def location(self, value: str | None, ing: Mapping[str, Any] | None = None) -> str:
         if not value:
             return (ing or {}).get("storage") or "pantry"
         key = norm(value)
@@ -32,14 +32,14 @@ class PantryService:
             raise KitchenError("validation_error", f"Lagerort „{value}“ unbekannt.", {"known": list(LOCATION_LABEL.values())})
         return LOCATIONS[key]
 
-    def estimated_best_before(self, ing: dict[str, Any], location: str, start: dt.date) -> dt.date:
+    def estimated_best_before(self, ing: Mapping[str, Any], location: str, start: dt.date) -> dt.date:
         if location == "freezer":
             days = ing.get("freezer_days") or 90
         else:
             days = ing.get("shelf_life_days") or 7
         return start + dt.timedelta(days=int(days))
 
-    def effective_bb(self, lot: dict[str, Any], ing: dict[str, Any] | None = None) -> dt.date | None:
+    def effective_bb(self, lot: Mapping[str, Any], ing: Mapping[str, Any] | None = None) -> dt.date | None:
         bb = dt.date.fromisoformat(lot["best_before_on"]) if lot.get("best_before_on") else None
         if lot.get("status") == "opened" and lot.get("opened_on") and ing and ing.get("opened_shelf_life_days") and lot["location"] != "freezer":
             opened_limit = dt.date.fromisoformat(lot["opened_on"]) + dt.timedelta(days=int(ing["opened_shelf_life_days"]))
@@ -83,7 +83,7 @@ class PantryService:
                 entry["bb"] = bb
         return stock
 
-    def add_lot(self, ing: dict[str, Any], qty: float, *, location: str | None = None, best_before: dt.date | None = None,
+    def add_lot(self, ing: Mapping[str, Any], qty: float, *, location: str | None = None, best_before: dt.date | None = None,
                 purchase_line_id: str | None = None, on: dt.date | None = None) -> dict[str, Any]:
         now, today = utc_now(), on or self.core.today()
         if ing.get("is_supply"):
@@ -173,7 +173,7 @@ class PantryService:
                 days_left = (bb - today).days if bb else None
                 if expiring_within_days is not None and (days_left is None or days_left > expiring_within_days):
                     continue
-                unit = "pc" if lot["kind"] == "prepared" else ing["base_unit"]
+                unit = "pc" if lot["kind"] == "prepared" or ing is None else ing["base_unit"]
                 items.append({
                     "name": name, "qty": fmt_qty(lot["qty"], unit).replace("Stück", "Portionen" if lot["kind"] == "prepared" else "Stück"),
                     "free_qty": fmt_qty(max(0.0, lot["qty"] - lot["reserved"]), unit) if lot["reserved"] else None,
@@ -257,6 +257,7 @@ class PantryService:
                             raise KitchenError("validation_error", f"Wie viel {ing['name']}?",
                                                ask_user=[{"question": f"Wie viel {ing['name']} ist es?"}])
                         warnings.append(f"Menge für {ing['name']} angenommen: {fmt_qty(qty, ing['base_unit'])}")
+                    assert loc is not None
                     self.add_lot(ing, qty, location=loc, best_before=bb)
                     lines.append(f"+ {fmt_qty(qty, ing['base_unit'])} {ing['name']} ({LOCATION_LABEL[loc]})")
                 elif act == "use":
@@ -294,6 +295,7 @@ class PantryService:
                     self._set_total(ing, qty, loc if raw.get("location") else None, bb)
                     lines.append(f"{ing['name']} = {fmt_qty(qty, ing['base_unit'])}")
                 elif act == "move":
+                    assert loc is not None
                     lots = [l for l in self.lots(ing["id"], include_staples=False) if l["location"] != loc]
                     left = qty if qty is not None else sum(l["qty"] for l in lots)
                     moved = 0.0
@@ -336,7 +338,7 @@ class PantryService:
                             warnings=warnings, next_actions=[action("undo_last_action", "Falls etwas falsch verstanden wurde")])
         return self.core.command("update_pantry", args, run)
 
-    def _update_supply(self, ing: dict[str, Any], act: str, amount: Any, raw: dict[str, Any], today: dt.date) -> list[str]:
+    def _update_supply(self, ing: Mapping[str, Any], act: str, amount: Any, raw: dict[str, Any], today: dt.date) -> list[str]:
         """Household supplies: bought/restocked, counted, running low/empty, or how long a pack lasts."""
         lines = self.supplies.supply_settings(ing, lasts_days=raw.get("lasts_days"), track=raw.get("track"))
         level = STAPLE_LEVELS.get(norm(raw.get("level") or ""))
@@ -356,7 +358,7 @@ class PantryService:
             lines.append(f"{ing['name']}: leer")
         return lines or [f"{ing['name']}: unverändert"]
 
-    def _set_total(self, ing: dict[str, Any], qty: float, loc: str | None, bb: dt.date | None) -> None:
+    def _set_total(self, ing: Mapping[str, Any], qty: float, loc: str | None, bb: dt.date | None) -> None:
         lots = [l for l in self.lots(ing["id"], include_staples=False) if not loc or l["location"] == loc]
         current = sum(l["qty"] for l in lots)
         today = self.core.today().isoformat()
@@ -377,12 +379,12 @@ class PantryService:
             self.core.conn.execute("UPDATE lot SET best_before_on = ?, is_estimated_bb = 0 WHERE ingredient_id = ? AND status IN ('sealed','opened') AND staple_level IS NULL",
                                    (bb.isoformat(), ing["id"]))
 
-    def _warn_reserved(self, ing: dict[str, Any], reserved_before: float, warnings: list[str]) -> None:
+    def _warn_reserved(self, ing: Mapping[str, Any], reserved_before: float, warnings: list[str]) -> None:
         free = sum(l["qty"] for l in self.lots(ing["id"], include_staples=False))
         if free + 1e-9 < reserved_before:
             warnings.append(f"{ing['name']} war für geplante Mahlzeiten reserviert; es fehlen jetzt {fmt_qty(reserved_before - free, ing['base_unit'])}.")
 
-    def _log_waste(self, ing: dict[str, Any], qty: float) -> None:
+    def _log_waste(self, ing: Mapping[str, Any], qty: float) -> None:
         self.core.conn.execute(
             "INSERT INTO cook_log (id, label, cooked_on, consumed, created_at) VALUES (?, 'waste', ?, ?, ?)",
             (new_id("ckl"), self.core.today().isoformat(), jdumps([{"ingredient_id": ing["id"], "qty": qty}]), utc_now()))

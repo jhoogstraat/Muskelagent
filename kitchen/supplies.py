@@ -9,7 +9,7 @@ statement ("eine Packung hält bei uns 3 Wochen") overrides it. Due supplies go 
 from __future__ import annotations
 
 import datetime as dt
-from typing import Any
+from typing import Any, Mapping
 
 from .catalog import norm
 from .core import KitchenBase
@@ -23,13 +23,13 @@ class SupplyService:
     def __init__(self, core: KitchenBase) -> None:
         self.core = core
 
-    def qty_label(self, qty: float, ing: dict[str, Any]) -> str:
+    def qty_label(self, qty: float, ing: Mapping[str, Any]) -> str:
         return fmt_packs(qty) if ing.get("is_supply") else fmt_qty(qty, ing["base_unit"])
 
     def _persons(self) -> int:
         return max(1, len(self.core.members()))
 
-    def _default_days_per_pack(self, ing: dict[str, Any]) -> float:
+    def _default_days_per_pack(self, ing: Mapping[str, Any]) -> float:
         days = float(ing.get("restock_days") or 30)
         if ing.get("restock_per_person", 1):
             days /= self._persons() ** 0.8  # two people use a bit less than twice as much
@@ -39,7 +39,7 @@ class SupplyService:
         row = self.core.conn.execute("SELECT * FROM supply_state WHERE id = ?", (ing_id,)).fetchone()
         return dict(row) if row else None
 
-    def _supply_upsert(self, ing: dict[str, Any], **values: Any) -> dict[str, Any]:
+    def _supply_upsert(self, ing: Mapping[str, Any], **values: Any) -> dict[str, Any]:
         state = self.supply_state(ing["id"])
         values["updated_at"] = utc_now()
         if state is None:
@@ -50,7 +50,9 @@ class SupplyService:
         else:
             self.core.conn.execute(f"UPDATE supply_state SET {', '.join(f'{k} = ?' for k in values)} WHERE id = ?",
                                    [*values.values(), ing["id"]])
-        return self.supply_state(ing["id"])  # type: ignore[return-value]
+        updated = self.supply_state(ing["id"])
+        assert updated is not None
+        return updated
 
     def supply_due_on(self, state: dict[str, Any] | None) -> dt.date | None:
         if not state or not state["tracking"]:
@@ -65,7 +67,7 @@ class SupplyService:
         return due
 
     # --- what happened -------------------------------------------------------------------------
-    def supply_refill(self, ing: dict[str, Any], packs: float, on: dt.date) -> None:
+    def supply_refill(self, ing: Mapping[str, Any], packs: float, on: dt.date) -> None:
         """Bought (or otherwise got) packs. Learns how long the previous packs lasted."""
         packs = max(packs, 0.5)
         state = self.supply_state(ing["id"])
@@ -88,14 +90,14 @@ class SupplyService:
         self._supply_upsert(ing, last_bought_on=on.isoformat(), packs=round(packs, 2), days_per_pack=dpp, days_source=source,
                             level="ok", level_on=None, snoozed_until=None, tracking=1)
 
-    def supply_count(self, ing: dict[str, Any], packs: float, on: dt.date) -> None:
+    def supply_count(self, ing: Mapping[str, Any], packs: float, on: dt.date) -> None:
         """The user counted what is at home ("noch 3 Packungen Klopapier"); not a consumption signal."""
         if packs <= 0:
             self.supply_level(ing, "empty", on)
             return
         self._supply_upsert(ing, last_bought_on=on.isoformat(), packs=packs, level="ok", level_on=None, snoozed_until=None, tracking=1)
 
-    def supply_level(self, ing: dict[str, Any], level: str, on: dt.date) -> None:
+    def supply_level(self, ing: Mapping[str, Any], level: str, on: dt.date) -> None:
         if level == "ok":
             state = self.supply_state(ing["id"])
             if state is None or not state["last_bought_on"]:
@@ -105,7 +107,7 @@ class SupplyService:
             return
         self._supply_upsert(ing, level=level, level_on=on.isoformat(), tracking=1)
 
-    def supply_had_enough(self, ing: dict[str, Any], on: dt.date) -> dt.date:
+    def supply_had_enough(self, ing: Mapping[str, Any], on: dt.date) -> dt.date:
         """It was due but there was still enough at home: wait a while and stretch the interval a bit."""
         state = self.supply_state(ing["id"]) or self._supply_upsert(ing, last_bought_on=on.isoformat(), packs=1)
         dpp = state["days_per_pack"] if state["days_source"] == "user" else round(state["days_per_pack"] * 1.15, 1)
@@ -114,7 +116,7 @@ class SupplyService:
                             level="ok", level_on=None, snoozed_until=until.isoformat())
         return until
 
-    def supply_settings(self, ing: dict[str, Any], *, lasts_days: float | None = None, track: bool | None = None) -> list[str]:
+    def supply_settings(self, ing: Mapping[str, Any], *, lasts_days: float | None = None, track: bool | None = None) -> list[str]:
         lines = []
         if lasts_days is not None:
             self._supply_upsert(ing, days_per_pack=float(lasts_days), days_source="user", tracking=1)
@@ -126,7 +128,7 @@ class SupplyService:
 
     # --- what is due ---------------------------------------------------------------------------
     def supplies_due(self, until: dt.date) -> list[dict[str, Any]]:
-        result = []
+        result: list[dict[str, Any]] = []
         for row in self.core.conn.execute("SELECT * FROM supply_state WHERE tracking = 1"):
             state = dict(row)
             due = self.supply_due_on(state)

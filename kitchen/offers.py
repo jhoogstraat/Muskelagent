@@ -11,7 +11,7 @@ import sqlite3
 import threading
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, Mapping, Protocol
 
 from .catalog import Catalog, norm, only_cuts as _only_cuts, variants
 from .db import connect, jdumps, jloads, utc_now
@@ -517,7 +517,7 @@ class OfferService:
         return result
 
 
-def offer_pack_in_base(offer: dict[str, Any], ing: dict[str, Any]) -> float | None:
+def offer_pack_in_base(offer: Mapping[str, Any], ing: Mapping[str, Any]) -> float | None:
     """Offer pack size expressed in the ingredient's base unit."""
     amount, unit = offer.get("pack_amount"), offer.get("pack_unit")
     if not amount:

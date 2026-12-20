@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlencode
 
+import anyio
 from pydantic import AnyUrl
 
 from mcp.server.auth.provider import (
@@ -415,16 +416,8 @@ class KitchenOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationCode, R
             self.conn.execute("COMMIT")
             return token
 
-    async def load_access_token(self, token: str) -> AccessToken | None:
-        t_hash = _sha256(token)
-        now = int(time.time())
+    def _load_access_token_db(self, token: str, t_hash: str, now: int) -> AccessToken | None:
         with self._lock:
-            cached = self._token_cache.get(t_hash)
-            if cached is not None:
-                if cached.expires_at is not None and cached.expires_at < now:
-                    self._token_cache.pop(t_hash, None)
-                    return None
-                return cached
             row = self.conn.execute(
                 "SELECT * FROM oauth_token WHERE token_hash = ? AND kind = 'access'",
                 (t_hash,),
@@ -443,6 +436,18 @@ class KitchenOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationCode, R
                 self._token_cache.clear()
             self._token_cache[t_hash] = tok
             return tok
+
+    async def load_access_token(self, token: str) -> AccessToken | None:
+        t_hash = _sha256(token)
+        now = int(time.time())
+        with self._lock:
+            cached = self._token_cache.get(t_hash)
+            if cached is not None:
+                if cached.expires_at is not None and cached.expires_at < now:
+                    self._token_cache.pop(t_hash, None)
+                    return None
+                return cached
+        return await anyio.to_thread.run_sync(self._load_access_token_db, token, t_hash, now)
 
     async def revoke_token(self, token: AccessToken | RefreshToken) -> None:
         t_hash = _sha256(token.token)

@@ -85,7 +85,7 @@ class StatusService:
                 if lot["kind"] == "prepared":
                     leftovers.append({"name": lot["label"], "portions": lot["qty"], "until": self.core.day_label(bb) if bb else None,
                                       "planned": lot["reserved"] > 0})
-                elif bb and (bb - today).days <= 2 and lot["qty"] - lot["reserved"] > 0:
+                elif ing is not None and bb and (bb - today).days <= 2 and lot["qty"] - lot["reserved"] > 0:
                     expiring.append({"name": ing["name"], "qty": fmt_qty(lot["qty"] - lot["reserved"], ing["base_unit"]),
                                      "until": self.core.day_label(bb), "expired": bb < today})
             restock = self.shopping.restock_preview()
