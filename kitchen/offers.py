@@ -517,6 +517,18 @@ class OfferService:
         return result
 
 
+def offer_metrics(offer: Mapping[str, Any]) -> tuple[float | None, int | None]:
+    """Return (protein_per_euro_g, discount_pct) for an offer."""
+    protein = (offer.get("nutrition") or {}).get("protein_g")
+    per_euro: float | None = None
+    if protein and offer.get("pack_amount") and offer.get("price_cents") and offer.get("pack_unit") in ("g", "ml"):
+        per_euro = round(protein * offer["pack_amount"] / 100 / (offer["price_cents"] / 100), 1)
+    disc: int | None = None
+    if offer.get("price_cents") and offer.get("regular_price_cents") and offer["regular_price_cents"] > offer["price_cents"]:
+        disc = round(100 * (1 - offer["price_cents"] / offer["regular_price_cents"]))
+    return per_euro, disc
+
+
 def offer_pack_in_base(offer: Mapping[str, Any], ing: Mapping[str, Any]) -> float | None:
     """Offer pack size expressed in the ingredient's base unit."""
     amount, unit = offer.get("pack_amount"), offer.get("pack_unit")

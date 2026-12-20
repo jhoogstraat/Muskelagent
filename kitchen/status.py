@@ -12,7 +12,7 @@ from .cooking import CookingService
 from .core import KitchenBase, MEAL_LABEL, action, envelope
 from .db import jloads
 from .digest import DigestService
-from .offers import OfferStore, offer_pack_in_base
+from .offers import OfferStore, offer_metrics, offer_pack_in_base
 from .openfoodfacts import OpenFoodFactsService
 from .pantry import PantryService
 from .planning import PlanningService
@@ -242,12 +242,7 @@ class StatusService:
                 if max_price_eur is not None and (o["price_cents"] is None or o["price_cents"] > max_price_eur * 100):
                     continue
                 pack = offer_pack_in_base(o, ing) if ing else None
-                per_euro = None
-                if protein and o["pack_amount"] and o["price_cents"] and o["pack_unit"] in ("g", "ml"):
-                    per_euro = round(protein * o["pack_amount"] / 100 / (o["price_cents"] / 100), 1)
-                disc = None
-                if o["price_cents"] and o["regular_price_cents"] and o["regular_price_cents"] > o["price_cents"]:
-                    disc = round(100 * (1 - o["price_cents"] / o["regular_price_cents"]))
+                per_euro, disc = offer_metrics(o)
                 unit_price = (f"{eur(o['unit_price_cents'])}/{o['unit_price_unit']}"
                               if o["unit_price_cents"] and o["unit_price_unit"] else None)
                 entry: dict[str, Any] = {

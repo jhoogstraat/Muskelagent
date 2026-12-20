@@ -1,297 +1,56 @@
-"""MCP facade: intent tools with guiding descriptions, over stdio or multi-tenant Streamable HTTP."""
+"""MCP facade: intent tools, resources, prompts, and CLI entry point over stdio or Streamable HTTP."""
 
 from __future__ import annotations
 
 import argparse
-from collections import OrderedDict
-import contextvars
 import functools
-import hmac
 import json
 import logging
 import os
 import re
 import sys
-import threading
-import time
 from pathlib import Path
 from typing import Annotated, Any, Callable, Literal
 
 import anyio
-from pydantic import BaseModel, Field
+from pydantic import Field
 
 from mcp.server.auth.middleware.auth_context import get_access_token
-from mcp.server.auth.settings import AuthSettings, ClientRegistrationOptions, RevocationOptions
+from mcp.server.auth.settings import AuthSettings
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 
-from .auth import KitchenOAuthProvider, render_login_page
-from .db import KitchenError, connect
-from .offers import OfferStore
+from .auth import KitchenOAuthProvider
+from .db import KitchenError
+from .http import (
+    SessionRegistry,
+    TenantManager,
+    active_kitchen as _active_kitchen,
+    build_http_app_with_factory,
+    parse_tenants,
+    register_http_routes,
+)
+from .schemas import (
+    BatchPrep,
+    BoughtItem,
+    Item,
+    Meal,
+    MealMacroBudget,
+    Member,
+    PantryItem,
+    Preference,
+    Recipe,
+    Restriction,
+    StorePref,
+    Target,
+    dump_model as _dump,
+)
 from .status import GUIDE, Kitchen
 
 DEFAULT_DB = Path.home() / ".local" / "share" / "muskelagent" / "kitchen.sqlite3"
 API_VERSION = "2.0"
 log = logging.getLogger("kitchen")
-_TENANT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
-_active_kitchen: contextvars.ContextVar[Kitchen | None] = contextvars.ContextVar("active_kitchen", default=None)
-
-
-# --- multi-tenancy --------------------------------------------------------------------------
-def parse_tenants(raw: str) -> dict[str, str]:
-    """Parse tenant map into {token: household_id} from JSON '{"house":"token"}' or 'house=token,house2=token2'."""
-    text = raw.strip()
-    if not text:
-        return {}
-    if text.startswith("{"):
-        pairs = json.loads(text)
-        if not isinstance(pairs, dict):
-            raise ValueError("KITCHEN_TENANTS JSON must be an object mapping household -> token")
-        items = list(pairs.items())
-    else:
-        items = []
-        for entry in re.split(r"[,\n]+", text):
-            entry = entry.strip()
-            if not entry or entry.startswith("#"):
-                continue
-            if "=" not in entry:
-                raise ValueError(f"Invalid tenant entry {entry!r}; expected household=token")
-            house, token = entry.split("=", 1)
-            items.append((house.strip(), token.strip()))
-    token_to_house: dict[str, str] = {}
-    for house, token in items:
-        if not _TENANT_RE.match(house):
-            raise ValueError(f"Invalid household id {house!r} (use letters, digits, -, _)")
-        if not token or "/" in token:
-            raise ValueError(f"Invalid token for household {house!r}")
-        if token in token_to_house:
-            raise ValueError(f"Duplicate token assigned to {house!r} and {token_to_house[token]!r}")
-        token_to_house[token] = house
-    return token_to_house
-
-
-class SessionRegistry:
-    """Thread-safe MCP session -> owner binding with SQLite persistence across restarts."""
-
-    def __init__(self, db_path: Path | None = None, *, max_cached: int = 10000) -> None:
-        self._lock = threading.Lock()
-        self._cache: OrderedDict[str, str] = OrderedDict()
-        self._max_cached = max_cached
-        self._conn = connect(db_path) if db_path is not None else None
-        if self._conn is not None:
-            self._conn.execute(
-                "CREATE TABLE IF NOT EXISTS mcp_session (sid TEXT PRIMARY KEY, owner TEXT NOT NULL, updated_at REAL NOT NULL)"
-            )
-            self._conn.commit()
-
-    def get(self, sid: str) -> str | None:
-        with self._lock:
-            owner = self._cache.get(sid)
-            if owner is not None:
-                self._cache.move_to_end(sid)
-                return owner
-            if self._conn is not None:
-                row = self._conn.execute("SELECT owner FROM mcp_session WHERE sid = ?", (sid,)).fetchone()
-                if row is not None:
-                    self._remember(sid, row[0])
-                    return row[0]
-            return None
-
-    def bind(self, sid: str, owner: str) -> None:
-        with self._lock:
-            self._remember(sid, owner)
-            if self._conn is not None:
-                self._conn.execute(
-                    "INSERT OR REPLACE INTO mcp_session (sid, owner, updated_at) VALUES (?, ?, ?)",
-                    (sid, owner, time.time()),
-                )
-                self._conn.commit()
-
-    def delete(self, sid: str) -> None:
-        with self._lock:
-            self._cache.pop(sid, None)
-            if self._conn is not None:
-                self._conn.execute("DELETE FROM mcp_session WHERE sid = ?", (sid,))
-                self._conn.commit()
-
-    def _remember(self, sid: str, owner: str) -> None:
-        self._cache[sid] = owner
-        self._cache.move_to_end(sid)
-        while len(self._cache) > self._max_cached:
-            self._cache.popitem(last=False)
-
-    def close(self) -> None:
-        with self._lock:
-            self._cache.clear()
-            if self._conn is not None:
-                self._conn.close()
-                self._conn = None
-
-
-class TenantManager:
-    """Manages isolated per-household Kitchen instances backed by one shared OfferStore."""
-
-    def __init__(self, *, tenants_dir: Path, token_to_house: dict[str, str], default_db: Path | None = None,
-                 offers_db: Path | None = None, offers_file: Path | None = None, auto_refresh: bool = True,
-                 max_open_tenants: int = 64, oauth_provider: KitchenOAuthProvider | None = None) -> None:
-        self.tenants_dir = tenants_dir
-        self.token_to_house = dict(token_to_house)
-        self.default_db = default_db
-        self.max_open_tenants = max(1, max_open_tenants)
-        self.oauth_provider = oauth_provider
-        self._lock = threading.RLock()
-        self._kitchens: OrderedDict[str, Kitchen] = OrderedDict()
-        self.offer_store = OfferStore(offers_db or (tenants_dir / "offers.sqlite3"),
-                                      offers_file=offers_file, auto_refresh=auto_refresh)
-        self.sessions = SessionRegistry(tenants_dir / "sessions.sqlite3")
-
-    def resolve_token(self, candidate: str) -> str | None:
-        for token, house in self.token_to_house.items():
-            if hmac.compare_digest(candidate, token):
-                return house
-        return None
-
-    def get(self, house: str) -> Kitchen:
-        with self._lock:
-            k = self._kitchens.get(house)
-            if k is not None:
-                self._kitchens.move_to_end(house)
-                return k
-            if house == "default" and self.default_db is not None:
-                db_path = self.default_db
-            else:
-                if not _TENANT_RE.match(house):
-                    raise ValueError(f"Invalid household id {house!r}")
-                db_path = self.tenants_dir / f"{house}.sqlite3"
-            k = Kitchen(db_path, offer_store=self.offer_store)
-            self._kitchens[house] = k
-            while len(self._kitchens) > self.max_open_tenants:
-                _, evicted = self._kitchens.popitem(last=False)
-                evicted.close()
-            return k
-
-    def close(self) -> None:
-        with self._lock:
-            for k in self._kitchens.values():
-                k.close()
-            self._kitchens.clear()
-            self.offer_store.close()
-            self.sessions.close()
-            if self.oauth_provider is not None:
-                self.oauth_provider.close()
-
-
-# --- input models ---------------------------------------------------------------------------
-class Item(BaseModel):
-    name: str = Field(description="Zutat, gern mit Menge: '500 g Hähnchenbrust', '2 Zwiebeln', 'Feta'")
-    qty: float | None = Field(None, description="Menge, falls nicht im Namen")
-    unit: str | None = Field(None, description="g, kg, ml, l, Stück, EL, TL, Packung, Dose, Becher …")
-    details: dict[str, Any] | None = Field(None, description="Nur für neue, unbekannte Zutaten: allergens (Liste), animal "
-                                                             "(meat/fish/dairy/egg/null), category, kcal, protein_g, carbs_g, fat_g pro 100 g. "
-                                                             "Unbekannter Haushaltsartikel (kein Lebensmittel): {non_food: true}")
-
-
-class PantryItem(Item):
-    action: Literal["add", "set", "use", "discard", "move", "level"] = Field(
-        "add", description="add=dazu, set=genaue Ist-Menge, use=verbraucht, discard=weggeworfen, move=Lagerort wechseln "
-                           "(z. B. einfrieren), level=Füllstand Grundzutat")
-    location: str | None = Field(None, description="Kühlschrank, Tiefkühler oder Vorrat; sonst üblicher Ort der Zutat")
-    best_before: str | None = Field(None, description="MHD, z. B. '2026-12-03' oder '3.12.'; ohne Angabe schätzt der Server")
-    level: str | None = Field(None, description="Für Grundzutaten (Salz, Öl) und Haushaltsartikel (Klopapier): voll, knapp, leer")
-    lasts_days: float | None = Field(None, description="Nur Haushaltsartikel: so viele Tage hält eine Packung bei uns")
-    track: bool | None = Field(None, description="Nur Haushaltsartikel: false = nicht mehr ans Nachkaufen erinnern")
-
-
-class BoughtItem(Item):
-    price_eur: float | None = Field(None, description="Bezahlter Preis für diese Position, wenn bekannt")
-    best_before: str | None = None
-    location: str | None = None
-
-
-class Recipe(BaseModel):
-    name: str
-    servings: float = Field(2, description="Für wie viele Portionen die Mengen gelten")
-    ingredients: list[str | Item] = Field(description="Zutaten mit Mengen für `servings` Portionen, z. B. '300 g Spaghetti'")
-    prep_min: int | None = None
-    cook_min: int | None = None
-    tags: list[str] | None = Field(None, description="z. B. vegetarisch, schnell, meal-prep, frühstück")
-    instructions: str | None = Field(None, description="Kurze Zubereitung")
-    cooked_shelf_life_days: float | None = Field(None, description="Wie lange Reste halten (Standard 3)")
-
-
-class Meal(BaseModel):
-    recipe: str | Recipe | None = Field(None, description="Name eines gespeicherten Rezepts, ein neues Rezept-Objekt, 'Reste', "
-                                                          "'auto' (Server wählt) oder 'nichts' (Termin frei lassen)")
-    date: str | None = Field(None, description="Tag: '2026-11-25', 'morgen', 'Dienstag'. Ohne Datum: nächster freier Termin")
-    meal_type: str | None = Field(None, description="Frühstück, Mittagessen, Abendessen, Snack")
-    servings: float | None = Field(None, description="Nur wenn abweichend von der Haushaltsgröße")
-
-
-class BatchPrep(BaseModel):
-    recipe: str | Recipe = Field(description="Rezeptname oder neues Rezept-Objekt zum Vorkochen (Meal-Prep)")
-    cook_date: str = Field(description="Tag, an dem vorgekocht wird, z. B. 'Sonntag' oder '2026-11-22'")
-    eat_dates: list[str] = Field(description="Tage, an denen die vorgekochten Portionen gegessen werden, z. B. ['Montag','Dienstag','Mittwoch','Donnerstag']")
-    eat_meal_type: str | None = Field(None, description="Mahlzeit für die Esstage, z. B. 'Mittagessen'")
-    cook_meal_type: str | None = Field(None, description="Optional: Slot am Kochtag, falls nicht an cook_date gegessen wird")
-    servings_per_meal: float | None = Field(None, description="Portionen pro Esstag (Standard: Haushaltsgröße)")
-
-
-class MealMacroBudget(BaseModel):
-    min_kcal: float | None = None
-    max_kcal: float | None = None
-    min_protein_g: float | None = None
-    max_protein_g: float | None = None
-    min_carbs_g: float | None = None
-    max_carbs_g: float | None = None
-    min_fat_g: float | None = None
-    max_fat_g: float | None = None
-
-
-class Member(BaseModel):
-    name: str
-    portion_factor: float | None = Field(None, description="1 = normale Portion, 0.5 = Kind, 1.3 = großer Hunger")
-    remove: bool = False
-
-
-class Restriction(BaseModel):
-    kind: Literal["allergy", "intolerance", "diet", "exclude"] = Field(
-        description="allergy/intolerance: z. B. Laktose, Gluten, Nüsse; diet: vegetarisch, vegan, pescetarisch; exclude: Zutat/Kategorie wie Pilze")
-    value: str
-    member: str | None = Field(None, description="Name des Mitglieds; leer = ganzer Haushalt")
-    remove: bool = False
-
-
-class Target(BaseModel):
-    nutrient: str = Field(description="kcal, protein, kohlenhydrate, fett")
-    daily_min: float | None = None
-    daily_max: float | None = None
-    member: str | None = None
-
-
-class StorePref(BaseModel):
-    name: str = Field(description="Kette, z. B. Lidl, Rewe, Aldi Süd")
-    stance: Literal["preferred", "neutral", "avoid"] = "preferred"
-    visit_cost_eur: float | None = Field(None, description="Aufwand eines Besuchs in Euro (Standard 1,50)")
-    remove: bool = False
-
-
-class Preference(BaseModel):
-    value: str = Field(description="Zutat, Kategorie oder Stichwort, z. B. 'Pilze', 'scharf', 'Fisch'")
-    like: bool = True
-    kind: Literal["ingredient", "tag"] = "ingredient"
-    remove: bool = False
-
-
-def _dump(value: Any) -> Any:
-    if isinstance(value, BaseModel):
-        return value.model_dump(exclude_none=True)
-    if isinstance(value, list):
-        return [_dump(v) for v in value]
-    if isinstance(value, dict):
-        return {k: _dump(v) for k, v in value.items()}
-    return value
-
 
 INSTRUCTIONS = f"""Kitchen Agent: plant Mahlzeiten, Einkäufe und Vorrat eines Haushalts. API {API_VERSION}.
 {GUIDE}"""
@@ -686,6 +445,7 @@ def build_server(
     def resource_digest() -> dict[str, Any]:
         return current().get_proactive_digest()
 
+    # --- MCP Prompts -------------------------------------------------------------------------
     @mcp.prompt(name="woche_planen", title="Woche planen")
     def woche_planen() -> str:
         return "Plane mir die nächste Woche (Abendessen). Nutze zuerst, was weg muss, und achte auf Angebote."
@@ -698,110 +458,13 @@ def build_server(
     def was_koche_ich_heute() -> str:
         return "Was koche ich heute? Schau in den Plan und den Vorrat."
 
-    @mcp.custom_route("/healthz", methods=["GET"])
-    async def healthz(request):  # type: ignore[no-untyped-def]
-        from starlette.responses import JSONResponse
-        return JSONResponse({"ok": True, "api_version": API_VERSION})
-
-    async def _digest_http(request):  # type: ignore[no-untyped-def]
-        from starlette.responses import JSONResponse
-        k: Kitchen | None = _active_kitchen.get()
-        if k is None and tenant_manager is not None:
-            auth = request.headers.get("authorization", "")
-            if auth.startswith("Bearer "):
-                bearer = auth[7:].strip()
-                house = tenant_manager.resolve_token(bearer)
-                if house is not None:
-                    k = await anyio.to_thread.run_sync(tenant_manager.get, house)
-                elif oauth_provider is not None:
-                    tok = await oauth_provider.load_access_token(bearer)
-                    if tok and tok.subject:
-                        k = await anyio.to_thread.run_sync(tenant_manager.get, tok.subject)
-        if k is None:
-            k = default_kitchen
-        if k is None:
-            return JSONResponse({"error": "unauthorized"}, status_code=401)
-        try:
-            expiry_days = int(request.query_params.get("expiry_days", "2"))
-        except ValueError:
-            expiry_days = 2
-        include_offers = request.query_params.get("include_offers", "1").lower() not in ("0", "false", "no")
-        try:
-            offer_limit = int(request.query_params.get("offer_limit", "5"))
-        except ValueError:
-            offer_limit = 5
-        kitchen_ref = k
-        result = await anyio.to_thread.run_sync(
-            lambda: kitchen_ref.get_proactive_digest(
-                expiry_days=expiry_days,
-                include_offers=include_offers,
-                offer_limit=offer_limit,
-            )
-        )
-        return JSONResponse(result)
-
-    @mcp.custom_route("/digest", methods=["GET"])
-    async def digest_route(request):  # type: ignore[no-untyped-def]
-        return await _digest_http(request)
-
-    @mcp.custom_route("/api/digest", methods=["GET"])
-    async def api_digest_route(request):  # type: ignore[no-untyped-def]
-        return await _digest_http(request)
-
-    if oauth_provider is not None:
-        _sec_headers = {
-            "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'",
-            "X-Frame-Options": "DENY",
-            "Cache-Control": "no-store",
-        }
-
-        @mcp.custom_route("/login", methods=["GET", "POST"])
-        async def login_route(request):  # type: ignore[no-untyped-def]
-            from starlette.responses import HTMLResponse, RedirectResponse
-            if request.method == "GET":
-                req_id = request.query_params.get("req", "")
-                pending = oauth_provider.get_pending(req_id)
-                if pending is None:
-                    return HTMLResponse("Authorization request expired. Please reconnect from your AI app.", status_code=400, headers=_sec_headers)
-                body = render_login_page(req_id=req_id, csrf=pending["csrf"], public_signup=oauth_provider.public_signup)
-                return HTMLResponse(body, headers=_sec_headers)
-
-            ip = (
-                request.headers.get("cf-connecting-ip")
-                or request.headers.get("x-forwarded-for", "").split(",")[0].strip()
-                or (request.client.host if request.client else "unknown")
-            )
-            if not oauth_provider.check_rate_limit(ip):
-                return HTMLResponse("Too many attempts. Please wait a few minutes.", status_code=429, headers=_sec_headers)
-            form = await request.form()
-            req_id = str(form.get("req") or "")
-            csrf = str(form.get("csrf") or "")
-            act = str(form.get("action") or "login")
-            username = str(form.get("username") or "")
-            password = str(form.get("password") or "")
-            invite_code = str(form.get("invite_code") or "")
-            pending = oauth_provider.get_pending(req_id)
-            if pending is None:
-                return HTMLResponse("Authorization request expired. Please reconnect from your AI app.", status_code=400, headers=_sec_headers)
-
-            if act == "register":
-                subject, err = await anyio.to_thread.run_sync(
-                    lambda: oauth_provider.register_user(username, password, invite_code=invite_code)
-                )
-                if err or subject is None:
-                    body = render_login_page(req_id=req_id, csrf=pending["csrf"], public_signup=oauth_provider.public_signup,
-                                             error=err or "Registration failed.", mode="register", username=username)
-                    return HTMLResponse(body, status_code=400, headers=_sec_headers)
-            else:
-                subject = await anyio.to_thread.run_sync(oauth_provider.authenticate_user, username, password)
-                if subject is None:
-                    body = render_login_page(req_id=req_id, csrf=pending["csrf"], public_signup=oauth_provider.public_signup,
-                                             error="Invalid household name or password.", mode="login", username=username)
-                    return HTMLResponse(body, status_code=401, headers=_sec_headers)
-
-            redirect_url = await anyio.to_thread.run_sync(oauth_provider.complete_authorization, req_id, csrf, subject)
-            return RedirectResponse(redirect_url, status_code=302, headers=_sec_headers)
-
+    register_http_routes(
+        mcp,
+        api_version=API_VERSION,
+        default_kitchen=default_kitchen,
+        tenant_manager=tenant_manager,
+        oauth_provider=oauth_provider,
+    )
     return mcp
 
 
@@ -819,160 +482,19 @@ def build_http_app(
     auto_refresh: bool = True,
 ) -> tuple[Any, TenantManager | None, Kitchen | None]:
     """Build the Streamable HTTP ASGI app (OAuth 2.1 multi-tenant, static-token multi-tenant, or single-tenant)."""
-    if issuer_url:
-        tdir = tenants_dir or (db_path.parent / "households")
-        issuer = issuer_url.rstrip("/")
-        oauth_provider = KitchenOAuthProvider(
-            tdir / "auth.sqlite3",
-            issuer_url=issuer,
-            invite_codes=invite_codes,
-            public_signup=public_signup,
-            max_households=max_households,
-        )
-        manager = TenantManager(
-            tenants_dir=tdir,
-            token_to_house=token_to_house or {},
-            offers_file=offers_file,
-            auto_refresh=auto_refresh,
-            oauth_provider=oauth_provider,
-        )
-        auth_settings = AuthSettings(
-            issuer_url=issuer,  # type: ignore[arg-type]
-            resource_server_url=f"{issuer}/mcp",  # type: ignore[arg-type]
-            validate_token_resource=True,
-            client_registration_options=ClientRegistrationOptions(
-                enabled=True, valid_scopes=["kitchen"], default_scopes=["kitchen"]
-            ),
-            revocation_options=RevocationOptions(enabled=True),
-        )
-        server = build_server(None, tenant_manager=manager, oauth_provider=oauth_provider, auth_settings=auth_settings)
-        app = _oauth_session_guard(server.streamable_http_app(host=host), oauth_provider, manager.sessions)
-        return app, manager, None
-    if token_to_house:
-        single_default = set(token_to_house.values()) == {"default"} and tenants_dir is None
-        tdir = tenants_dir or (db_path.parent / "households")
-        manager = TenantManager(
-            tenants_dir=tdir,
-            token_to_house=token_to_house,
-            default_db=db_path if "default" in token_to_house.values() else None,
-            offers_db=db_path if single_default else None,
-            offers_file=offers_file,
-            auto_refresh=auto_refresh,
-        )
-        server = build_server(None)
-        app = _tenant_gate(server.streamable_http_app(host=host), manager)
-        return app, manager, None
-    kitchen = Kitchen(db_path, offers_file=offers_file, auto_refresh=auto_refresh)
-    server = build_server(kitchen)
-    return server.streamable_http_app(host=host), None, kitchen
-
-
-def _oauth_session_guard(app: Any, oauth_provider: KitchenOAuthProvider, sessions: SessionRegistry) -> Any:
-    """Bind MCP session IDs to the OAuth subject that created them, blocking cross-user session reuse."""
-
-    async def guarded_app(scope, receive, send):  # type: ignore[no-untyped-def]
-        if scope["type"] != "http" or scope.get("path") != "/mcp":
-            await app(scope, receive, send)
-            return
-        headers = {k.lower(): v for k, v in (scope.get("headers") or [])}
-        auth = headers.get(b"authorization", b"").decode("latin1")
-        subject: str | None = None
-        if auth.startswith("Bearer "):
-            tok = await oauth_provider.load_access_token(auth[7:].strip())
-            if tok and tok.subject:
-                subject = tok.subject
-        req_sid = headers.get(b"mcp-session-id", b"").decode("latin1").strip()
-        if req_sid and subject:
-            owner = sessions.get(req_sid)
-            if owner is not None and owner != subject:
-                await send({"type": "http.response.start", "status": 403, "headers": [(b"content-type", b"application/json")]})
-                await send({"type": "http.response.body", "body": b'{"error":"forbidden"}'})
-                return
-            if scope.get("method") == "DELETE":
-                sessions.delete(req_sid)
-
-        async def tracked_send(message):  # type: ignore[no-untyped-def]
-            if subject and message["type"] == "http.response.start":
-                for k, v in message.get("headers") or ():
-                    if k.lower() == b"mcp-session-id":
-                        sid = v.decode("latin1").strip()
-                        if sid:
-                            sessions.bind(sid, subject)
-            await send(message)
-
-        await app(scope, receive, tracked_send)
-
-    return guarded_app
-
-
-def _tenant_gate(app: Any, manager: TenantManager) -> Any:
-    """Multi-tenant secret gate for HTTP mode; /healthz stays open for uptime checks.
-
-    Each household has its own secret token, accepted either as `Authorization: Bearer <token>`
-    or as a URL path prefix `https://host/<token>/mcp` (for ChatGPT/claude.ai connectors).
-    MCP session IDs are bound to the tenant that created them.
-    """
-    sessions = manager.sessions
-
-    async def reject(send, status: int, code: str) -> None:  # type: ignore[no-untyped-def]
-        body = json.dumps({"error": code}).encode()
-        await send({"type": "http.response.start", "status": status, "headers": [(b"content-type", b"application/json")]})
-        await send({"type": "http.response.body", "body": body})
-
-    async def gated(scope, receive, send):  # type: ignore[no-untyped-def]
-        if scope["type"] != "http" or scope.get("path") == "/healthz":
-            await app(scope, receive, send)
-            return
-
-        path = scope.get("path") or ""
-        headers = {k.lower(): v for k, v in (scope.get("headers") or [])}
-        house: str | None = None
-
-        # 1. Secret URL prefix: /<token>/mcp
-        segments = path.split("/", 2)
-        if len(segments) >= 2 and segments[1]:
-            house = manager.resolve_token(segments[1])
-            if house is not None:
-                inner = "/" + segments[2] if len(segments) == 3 else "/"
-                scope = dict(scope, path=inner, raw_path=inner.encode())
-
-        # 2. Authorization: Bearer <token>
-        if house is None:
-            auth = headers.get(b"authorization", b"").decode("latin1")
-            if auth.startswith("Bearer "):
-                house = manager.resolve_token(auth[7:].strip())
-
-        if house is None:
-            await reject(send, 401, "unauthorized")
-            return
-
-        # 3. Verify MCP session belongs to this tenant (and clean up on DELETE)
-        req_sid = headers.get(b"mcp-session-id", b"").decode("latin1").strip()
-        if req_sid:
-            owner = sessions.get(req_sid)
-            if owner is not None and owner != house:
-                await reject(send, 403, "forbidden")
-                return
-            if scope.get("method") == "DELETE":
-                sessions.delete(req_sid)
-
-        async def tracked_send(message):  # type: ignore[no-untyped-def]
-            if message["type"] == "http.response.start":
-                for k, v in message.get("headers") or ():
-                    if k.lower() == b"mcp-session-id":
-                        sid = v.decode("latin1").strip()
-                        if sid:
-                            sessions.bind(sid, house)
-            await send(message)
-
-        kitchen = await anyio.to_thread.run_sync(manager.get, house)
-        token_ctx = _active_kitchen.set(kitchen)
-        try:
-            await app(scope, receive, tracked_send)
-        finally:
-            _active_kitchen.reset(token_ctx)
-
-    return gated
+    return build_http_app_with_factory(
+        build_server,
+        host=host,
+        db_path=db_path,
+        tenants_dir=tenants_dir,
+        token_to_house=token_to_house,
+        issuer_url=issuer_url,
+        invite_codes=invite_codes,
+        public_signup=public_signup,
+        max_households=max_households,
+        offers_file=offers_file,
+        auto_refresh=auto_refresh,
+    )
 
 
 def _load_token_map(args: argparse.Namespace) -> dict[str, str]:
@@ -1050,6 +572,18 @@ def main(argv: list[str] | None = None) -> int:
     )
     uvicorn.run(app, host=args.host, port=args.port, log_level="warning")
     return 0
+
+
+__all__ = [
+    "API_VERSION",
+    "DEFAULT_DB",
+    "SessionRegistry",
+    "TenantManager",
+    "build_http_app",
+    "build_server",
+    "main",
+    "parse_tenants",
+]
 
 
 if __name__ == "__main__":
