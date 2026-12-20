@@ -114,18 +114,41 @@ class CookingService:
                 self.core.conn.execute("UPDATE reservation SET status = 'consumed' WHERE slot_id = ? AND status = 'active'", (slot["id"],))
                 self.core.conn.execute("UPDATE meal_slot SET status = 'cooked', updated_at = ? WHERE id = ?", (utc_now(), slot["id"]))
             label = recipe["name"] if recipe else str(args.get("recipe") or "Gekocht")
+            batch_eat_slots: list[dict[str, Any]] = []
+            if slot and slot.get("batch_id") and slot.get("batch_role") == "cook":
+                batch_eat_slots = [
+                    dict(r) for r in self.core.conn.execute(
+                        "SELECT * FROM meal_slot WHERE batch_id = ? AND batch_role = 'eat' AND status = 'planned' ORDER BY date_on",
+                        (slot["batch_id"],),
+                    )
+                ]
             leftover = args.get("leftover_servings")
             if leftover is None and args.get("servings_eaten") is not None:
                 leftover = max(0.0, servings - float(args["servings_eaten"]))
+            elif leftover is None and batch_eat_slots:
+                leftover = sum(float(s["servings"]) for s in batch_eat_slots)
             leftover_id = None
             if leftover and float(leftover) > 0:
                 leftover_id = new_id("lot")
                 shelf = recipe["cooked_shelf_life_days"] if recipe else 3
+                lot_label = f"{label} (Meal-Prep)" if batch_eat_slots else f"{label} (Reste)"
                 self.core.conn.execute(
                     "INSERT INTO lot (id, ingredient_id, kind, recipe_id, label, qty, location, best_before_on, is_estimated_bb, added_on, "
                     "created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,1,?,?,?)",
-                    (leftover_id, self.core.leftover_ingredient(), "prepared", recipe["id"] if recipe else None, f"{label} (Reste)",
+                    (leftover_id, self.core.leftover_ingredient(), "prepared", recipe["id"] if recipe else None, lot_label,
                      float(leftover), "fridge", (day + dt.timedelta(days=int(shelf))).isoformat(), day.isoformat(), utc_now(), utc_now()))
+                if batch_eat_slots:
+                    leftover_ing = self.core.leftover_ingredient()
+                    now_ts = utc_now()
+                    for eat_slot in batch_eat_slots:
+                        self.core.conn.execute(
+                            "UPDATE meal_slot SET lot_id = ?, updated_at = ? WHERE id = ?",
+                            (leftover_id, now_ts, eat_slot["id"]),
+                        )
+                        self.core.conn.execute(
+                            "INSERT INTO reservation (id, slot_id, ingredient_id, lot_id, qty) VALUES (?,?,?,?,?)",
+                            (new_id("res"), eat_slot["id"], leftover_ing, leftover_id, float(eat_slot["servings"])),
+                        )
             self.core.conn.execute(
                 "INSERT INTO cook_log (id, slot_id, recipe_id, label, cooked_on, meal_type, servings_cooked, servings_eaten, leftover_lot_id, consumed, created_at) "
                 "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
@@ -142,15 +165,18 @@ class CookingService:
                 summary += f" – abgebucht: {', '.join(consumed_lines[:6])}{' …' if len(consumed_lines) > 6 else ''}"
             next_actions = []
             if leftover_id and leftover is not None:
-                summary += f"; {float(leftover):g} Portionen Reste im Kühlschrank"
-                upcoming_slot = self.core.conn.execute(
-                    "SELECT date_on, meal_type FROM meal_slot WHERE status = 'planned' AND date_on > ? AND date_on <= ? "
-                    "ORDER BY date_on, meal_type LIMIT 1",
-                    (day.isoformat(), (day + dt.timedelta(days=3)).isoformat()),
-                ).fetchone()
-                rev_args = ({"replace_meals": [{"date": upcoming_slot["date_on"], "meal_type": upcoming_slot["meal_type"], "recipe": "Reste"}]}
-                            if upcoming_slot else None)
-                next_actions.append(action("revise_plan", "Reste in einen kommenden Termin einplanen (recipe: 'Reste')", rev_args))
+                if batch_eat_slots:
+                    summary += f"; {float(leftover):g} Portionen vorgekocht & für {len(batch_eat_slots)} Termine reserviert"
+                else:
+                    summary += f"; {float(leftover):g} Portionen Reste im Kühlschrank"
+                    upcoming_slot = self.core.conn.execute(
+                        "SELECT date_on, meal_type FROM meal_slot WHERE status = 'planned' AND date_on > ? AND date_on <= ? "
+                        "ORDER BY date_on, meal_type LIMIT 1",
+                        (day.isoformat(), (day + dt.timedelta(days=3)).isoformat()),
+                    ).fetchone()
+                    rev_args = ({"replace_meals": [{"date": upcoming_slot["date_on"], "meal_type": upcoming_slot["meal_type"], "recipe": "Reste"}]}
+                                if upcoming_slot else None)
+                    next_actions.append(action("revise_plan", "Reste in einen kommenden Termin einplanen (recipe: 'Reste')", rev_args))
             next_actions.append(action("undo_last_action", "Falls falsch gebucht"))
             if not slot and recipe:
                 warnings.append("Das war nicht geplant – Zutaten wurden trotzdem abgebucht.")

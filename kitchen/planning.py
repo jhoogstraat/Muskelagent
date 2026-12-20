@@ -107,6 +107,154 @@ class PlanningService:
         lots.sort(key=lambda l: l["best_before_on"] or "9999")
         return lots[0] if lots else None
 
+    def _apply_batch_cooking(self, req: dict[str, Any], batches: list[dict[str, Any]], warnings: list[str]) -> None:
+        """Expand meal-prep / batch-cooking specs into linked cook + eat slots."""
+        if not batches:
+            return
+        start = _d(req["start_on"])
+        servings_default = req.get("servings") or self.core.servings_default()
+        for batch in batches:
+            raw_recipe = batch.get("recipe")
+            if isinstance(raw_recipe, dict):
+                raw_recipe = dict(raw_recipe)
+                raw_recipe.setdefault("is_meal_prep", True)
+            spec = self._meal_spec({"recipe": raw_recipe}, warnings)
+            if not spec.get("recipe_id"):
+                raise KitchenError("validation_error", "batch_cooking braucht ein konkretes Rezept.")
+            recipe = self.recipes.recipe(spec["recipe_id"])
+
+            cook_day = self.core.parse_day(batch.get("cook_date"), ref=start)
+            if cook_day is None:
+                raise KitchenError("validation_error", "batch_cooking braucht cook_date (z. B. 'Sonntag').")
+
+            raw_eat_dates = batch.get("eat_dates") or []
+            if not raw_eat_dates:
+                raise KitchenError("validation_error", "batch_cooking braucht mindestens einen Tag in eat_dates.")
+            eat_days: list[dt.date] = []
+            for raw_d in raw_eat_dates:
+                d = self.core.parse_day(raw_d, ref=cook_day)
+                if d is None:
+                    raise KitchenError("validation_error", f"Ungültiges Datum in eat_dates: {raw_d!r}")
+                if d < cook_day:
+                    raise KitchenError("validation_error", f"Esstag {self.core.day_label(d)} liegt vor dem Kochtag {self.core.day_label(cook_day)}.")
+                if d not in eat_days:
+                    eat_days.append(d)
+            eat_days.sort()
+
+            # Expand plan window if cook_day is earlier or eat_days are later
+            if cook_day < start:
+                shift = (start - cook_day).days
+                req["start_on"] = cook_day.isoformat()
+                req["days"] = min(14, req["days"] + shift)
+                start = cook_day
+            end = start + dt.timedelta(days=req["days"] - 1)
+            latest = max([cook_day, *eat_days])
+            if latest > end:
+                new_days = (latest - start).days + 1
+                if new_days > 14:
+                    raise KitchenError("validation_error", "Batch-Cooking überschreitet die maximale Planlänge von 14 Tagen.")
+                req["days"] = new_days
+
+            eat_mt = self.core.meal_type(batch.get("eat_meal_type"), req["meal_types"][0])
+            per_meal = float(batch.get("servings_per_meal") or servings_default)
+            if per_meal <= 0:
+                raise KitchenError("validation_error", "servings_per_meal muss größer als 0 sein.")
+            total_servings = round(per_meal * len(eat_days), 2)
+            batch_id = new_id("bat")
+            eat_on_cook_day = cook_day in eat_days
+
+            if eat_on_cook_day:
+                cook_mt = eat_mt
+            elif batch.get("cook_meal_type"):
+                cook_mt = self.core.meal_type(batch["cook_meal_type"])
+            else:
+                # Pick a free slot on cook_day (prefer eat_mt, then dinner, then snack)
+                cook_mt = eat_mt
+                for cand in (eat_mt, "dinner", "lunch", "snack"):
+                    if f"{cook_day.isoformat()}:{cand}" not in req["assignments"]:
+                        cook_mt = cand
+                        break
+
+            cook_key = f"{cook_day.isoformat()}:{cook_mt}"
+            if cook_mt not in req["meal_types"] and cook_key not in req.get("extra_slots", []):
+                req.setdefault("extra_slots", []).append(cook_key)
+            req["assignments"][cook_key] = {
+                "recipe_id": recipe["id"],
+                "label": recipe["name"],
+                "source": "requested",
+                "servings": per_meal if eat_on_cook_day else total_servings,
+                "batch_id": batch_id,
+                "batch_role": "cook",
+                "batch_total_servings": total_servings,
+                "eat_on_cook_day": eat_on_cook_day,
+                "reason": f"Meal-Prep ({total_servings:g} Portionen für {len(eat_days)} Tage)",
+            }
+
+            shelf_days = float(recipe.get("cooked_shelf_life_days") or 3)
+            for ed in eat_days:
+                if ed == cook_day:
+                    continue
+                eat_key = f"{ed.isoformat()}:{eat_mt}"
+                if eat_mt not in req["meal_types"] and eat_key not in req.get("extra_slots", []):
+                    req.setdefault("extra_slots", []).append(eat_key)
+                req["assignments"][eat_key] = {
+                    "recipe_id": recipe["id"],
+                    "label": recipe["name"],
+                    "source": "requested",
+                    "servings": per_meal,
+                    "batch_id": batch_id,
+                    "batch_role": "eat",
+                    "cooked_on": cook_day.isoformat(),
+                    "reason": f"Meal-Prep vom {self.core.day_label(cook_day)}",
+                }
+                if (ed - cook_day).days > shelf_days:
+                    warnings.append(
+                        f"Meal-Prep „{recipe['name']}“ am {self.core.day_label(ed)} liegt {(ed - cook_day).days} Tage nach dem Kochen "
+                        f"(Haltbarkeit ca. {shelf_days:g} Tage) – spätere Portionen am besten einfrieren."
+                    )
+
+    def _normalize_meal_budgets(self, raw: dict[str, Any] | None) -> dict[str, dict[str, float]]:
+        if not raw:
+            return {}
+        allowed_keys = ("min_kcal", "max_kcal", "min_protein_g", "max_protein_g",
+                        "min_carbs_g", "max_carbs_g", "min_fat_g", "max_fat_g")
+        out: dict[str, dict[str, float]] = {}
+        for meal_name, limits in raw.items():
+            if not isinstance(limits, dict):
+                continue
+            mt = self.core.meal_type(meal_name)
+            clean: dict[str, float] = {}
+            for k in allowed_keys:
+                if limits.get(k) is not None:
+                    clean[k] = float(limits[k])
+            if clean:
+                out[mt] = clean
+        return out
+
+    @staticmethod
+    def _eval_meal_budget(per_serving: dict[str, float], budget: dict[str, float]) -> list[str]:
+        issues: list[str] = []
+        checks = [
+            ("min_kcal", "kcal", "min", "kcal"),
+            ("max_kcal", "kcal", "max", "kcal"),
+            ("min_protein_g", "protein_g", "min", "g Protein"),
+            ("max_protein_g", "protein_g", "max", "g Protein"),
+            ("min_carbs_g", "carbs_g", "min", "g Kohlenhydrate"),
+            ("max_carbs_g", "carbs_g", "max", "g Kohlenhydrate"),
+            ("min_fat_g", "fat_g", "min", "g Fett"),
+            ("max_fat_g", "fat_g", "max", "g Fett"),
+        ]
+        for bkey, nkey, mode, unit in checks:
+            limit = budget.get(bkey)
+            if limit is None:
+                continue
+            val = per_serving.get(nkey, 0.0)
+            if mode == "min" and val < limit:
+                issues.append(f"{val:.0f} < min {limit:.0f} {unit}")
+            elif mode == "max" and val > limit:
+                issues.append(f"{val:.0f} > max {limit:.0f} {unit}")
+        return issues
+
     def _new_request(self, args: dict[str, Any], warnings: list[str]) -> dict[str, Any]:
         hh = self.core.household()
         now = self.core.clock.now()
@@ -126,10 +274,64 @@ class PlanningService:
             "max_stores": int(args.get("max_stores") or hh["max_stores_per_trip"]),
             "shopping_days": [d.isoformat() for raw_d in args.get("shopping_days") or []
                               if (d := self.core.parse_day(raw_d, ref=start)) is not None] or None,
-            "stores_only": args.get("stores") or None, "assignments": {}, "avoid": {}, "pending": True,
+            "stores_only": args.get("stores") or None,
+            "meal_macro_budgets": self._normalize_meal_budgets(args.get("meal_macro_budgets")),
+            "assignments": {}, "avoid": {}, "pending": True,
         }
         self._apply_meals(req, args.get("meals") or [], warnings)
+        self._apply_batch_cooking(req, args.get("batch_cooking") or [], warnings)
         return req
+
+    def get_current_plan(self) -> dict[str, Any]:
+        """Return a standardized JSON snapshot of the current confirmed (or latest draft) meal plan."""
+        def run() -> dict[str, Any]:
+            today = self.core.today()
+            plan = self.core.conn.execute(
+                "SELECT * FROM meal_plan WHERE status = 'confirmed' AND end_on >= ? ORDER BY start_on LIMIT 1",
+                (today.isoformat(),),
+            ).fetchone()
+            if plan is None:
+                plan = self.core.conn.execute(
+                    "SELECT * FROM meal_plan WHERE status IN ('confirmed','draft') ORDER BY updated_at DESC LIMIT 1"
+                ).fetchone()
+            if plan is None:
+                return envelope("Aktuell kein Mahlzeitenplan vorhanden.", {"plan": None, "meals": []})
+            rows = self.core.conn.execute(
+                "SELECT s.*, coalesce(rc.name, l.label) AS label FROM meal_slot s "
+                "LEFT JOIN recipe rc ON rc.id = s.recipe_id LEFT JOIN lot l ON l.id = s.lot_id "
+                "WHERE s.plan_id = ? AND s.status != 'cancelled' ORDER BY s.date_on, s.meal_type",
+                (plan["id"],),
+            ).fetchall()
+            meals = [
+                {
+                    "date": r["date_on"],
+                    "day": self.core.day_label(r["date_on"]),
+                    "meal_type": r["meal_type"],
+                    "meal": MEAL_LABEL.get(r["meal_type"], r["meal_type"]),
+                    "recipe": r["label"],
+                    "servings": r["servings"],
+                    "status": r["status"],
+                    "batch_id": r["batch_id"],
+                    "batch_role": r["batch_role"],
+                    "note": r["note"],
+                }
+                for r in rows
+            ]
+            return envelope(
+                f"Aktueller Plan ({plan['status']}): {self.core.day_label(plan['start_on'])}–{self.core.day_label(plan['end_on'])}, {len(meals)} Mahlzeiten.",
+                {
+                    "plan": {
+                        "id": plan["id"],
+                        "status": plan["status"],
+                        "revision": plan["revision"],
+                        "proposal_id": f"{plan['id']}.r{plan['revision']}",
+                        "start_on": plan["start_on"],
+                        "end_on": plan["end_on"],
+                    },
+                    "meals": meals,
+                },
+            )
+        return self.core.read(run)
 
     # --- tools -------------------------------------------------------------------------------
     def plan_meals(self, args: dict[str, Any]) -> dict[str, Any]:
@@ -189,6 +391,10 @@ class PlanningService:
                 self._apply_meals(req, [meal | {"date": day.isoformat(), "meal_type": mt}], warnings)
             if args.get("meals"):
                 self._apply_meals(req, args["meals"], warnings)
+            if args.get("batch_cooking"):
+                self._apply_batch_cooking(req, args["batch_cooking"], warnings)
+            if args.get("meal_macro_budgets") is not None:
+                req["meal_macro_budgets"] = self._normalize_meal_budgets(args["meal_macro_budgets"])
             req["pending"] = True
             revision = plan["revision"] + 1
             proposal = self._compute(req, plan["id"], revision, warnings)
@@ -302,9 +508,15 @@ class PlanningService:
         for check in (proposal.get("nutrition") or {}).get("targets") or []:
             if check["nutrient"] == "protein_g" and check["status"] == "zu niedrig":
                 protein_penalty += max(0.0, check["target_share"] - check["planned_per_day"]) * 15
+        # Penalize per-meal macro budget mismatches so joint search doesn't swap away a compliant meal just to save cents.
+        meal_budget_penalty = sum(
+            2000 * len((m.get("macro_budget") or {}).get("issues") or [])
+            for m in proposal.get("meals") or []
+            if (m.get("macro_budget") or {}).get("status") == "mismatch"
+        )
         # Open slots are strongly penalized so we never drop a filled meal just to save money.
         open_penalty = len(proposal.get("open_slots") or []) * 100_000
-        return totals["food_cents"] + visit_cents + waste_cents + 5 * over_budget + protein_penalty + open_penalty
+        return totals["food_cents"] + visit_cents + waste_cents + 5 * over_budget + protein_penalty + meal_budget_penalty + open_penalty
 
     def _compute(self, req: dict[str, Any], plan_id: str, revision: int, warnings: list[str],
                  keep_internal: bool = False) -> dict[str, Any]:
@@ -364,7 +576,8 @@ class PlanningService:
         for key, day, mt in self._slot_keys(req):
             spec = req["assignments"].get(key)
             slot = {"key": key, "date": day, "meal_type": mt, "servings": servings_default, "recipe_id": None, "lot_id": None,
-                    "source": None, "reason": None}
+                    "source": None, "reason": None, "batch_id": None, "batch_role": None,
+                    "batch_total_servings": None, "eat_on_cook_day": True, "cooked_on": None}
             if key in done:
                 slot.update(source="done", reason=done[key]["status"], label=done[key]["label"])
             elif spec:
@@ -373,7 +586,16 @@ class PlanningService:
                 elif spec.get("lot_id"):
                     slot.update(lot_id=spec["lot_id"], source="leftover", reason="Reste verwerten")
                 elif spec.get("recipe_id"):
-                    slot.update(recipe_id=spec["recipe_id"], source=spec.get("source") or "requested", reason=spec.get("reason"))
+                    slot.update(
+                        recipe_id=spec["recipe_id"],
+                        source=spec.get("source") or "requested",
+                        reason=spec.get("reason"),
+                        batch_id=spec.get("batch_id"),
+                        batch_role=spec.get("batch_role"),
+                        batch_total_servings=spec.get("batch_total_servings"),
+                        eat_on_cook_day=spec.get("eat_on_cook_day", True),
+                        cooked_on=spec.get("cooked_on"),
+                    )
                 if spec.get("servings"):
                     slot["servings"] = float(spec["servings"])
             slots.append(slot)
@@ -445,12 +667,13 @@ class PlanningService:
         likes = {p["value"] for p in prefs if p["weight"] > 0}
         dislikes = {p["value"] for p in prefs if p["weight"] < 0}
         protein_goal = self.core.conn.execute("SELECT 1 FROM nutrition_target WHERE nutrient = 'protein_g' AND daily_min IS NOT NULL").fetchone()
+        meal_budgets = req.get("meal_macro_budgets") or {}
         candidate_meta = [
             (
                 recipe,
                 [norm(i["ingredient"]["name"]) for i in recipe["ingredients"]],
                 set(recipe["tags"]),
-                3 * self.recipes.recipe_summary(recipe)["per_serving"]["protein_g"] if protein_goal else 0.0,
+                self.recipes.recipe_summary(recipe)["per_serving"],
             )
             for recipe in candidates
         ]
@@ -471,10 +694,18 @@ class PlanningService:
             day = _d(slot["date"])
             avoid = set(req.get("avoid", {}).get(slot["key"], []))
             best = None
-            for recipe, names, tags, prot_bonus in candidate_meta:
+            slot_budget = meal_budgets.get(slot["meal_type"])
+            for recipe, names, tags, per_serving in candidate_meta:
                 if recipe["id"] in avoid or (recipe["id"] in in_plan and not recipe["is_meal_prep"]):
                     continue
+                prot_bonus = 3 * per_serving["protein_g"] if protein_goal else 0.0
                 score, reasons = prot_bonus, []
+                if slot_budget:
+                    budget_issues = self._eval_meal_budget(per_serving, slot_budget)
+                    if not budget_issues:
+                        score += 250
+                    else:
+                        score -= 400 * len(budget_issues)
                 breakfast_like = bool(tags & {"frühstück", "breakfast", "fruehstueck"})
                 if (slot["meal_type"] == "breakfast") != breakfast_like:
                     score -= 1500
@@ -565,6 +796,10 @@ class PlanningService:
             recipe = recipes.get(slot["recipe_id"]) if slot["recipe_id"] else None
             if recipe is None:
                 continue
+            if slot.get("batch_role") == "eat":
+                # Ingredients are already accounted for on the linked batch cook slot.
+                continue
+            cook_servings = float(slot["batch_total_servings"]) if slot.get("batch_role") == "cook" and slot.get("batch_total_servings") else slot["servings"]
             for item in recipe["ingredients"]:
                 ing = item["ingredient"]
                 if item["is_optional"]:
@@ -573,7 +808,7 @@ class PlanningService:
                     if ing["id"] not in stock_staples:
                         staples_missing.add(ing["id"])
                     continue
-                need = item["qty_per_serving"] * slot["servings"]
+                need = item["qty_per_serving"] * cook_servings
                 if need <= 1e-9:
                     continue
                 usable = sorted((p for p in by_ing.get(ing["id"], ()) if p["qty"] > 1e-9 and p["from"] <= day
@@ -708,7 +943,9 @@ class PlanningService:
                 meals.append(entry)
                 continue
             recipe = recipes[slot["recipe_id"]]
-            summary = self.recipes.recipe_summary(recipe, slot["servings"], offer_nutrition=offer_nutrition)
+            is_prep_only = slot.get("batch_role") == "cook" and not slot.get("eat_on_cook_day", True)
+            summary_servings = float(slot["batch_total_servings"]) if slot.get("batch_role") == "cook" and slot.get("batch_total_servings") else slot["servings"]
+            summary = self.recipes.recipe_summary(recipe, summary_servings, offer_nutrition=offer_nutrition)
             if summary.get("used_offer_nutrition"):
                 used_offer_nutrition = True
             cost = sum(a["qty"] * unit_cost.get((a.get("trip", -1), a["ing"]), 0) for a in final["allocations"][slot["key"]] if a.get("trip") is not None)
@@ -716,14 +953,33 @@ class PlanningService:
             entry.update(recipe=recipe["name"], recipe_id=recipe["id"], reason=slot["reason"], time_min=summary["time_min"],
                          per_serving=summary["per_serving"], est_cost_cents=round(cost),
                          uses_pantry=sorted({self.core.catalog.get(a["ing"])["name"] for a in from_pantry}))
+            if slot.get("batch_id"):
+                entry["batch_id"] = slot["batch_id"]
+                entry["batch_role"] = slot["batch_role"]
+                if slot.get("batch_role") == "cook":
+                    entry["batch_servings"] = summary_servings
+                    if is_prep_only:
+                        entry["prep_only"] = True
+                elif slot.get("cooked_on"):
+                    entry["cooked_on"] = slot["cooked_on"]
             reasons = self.recipes.recipe_violations(recipe, restrictions)
             if reasons:
                 entry["violations"] = reasons
             unknown = self.recipes.recipe_unknowns(recipe, restrictions)
             if unknown:
                 entry["unchecked_ingredients"] = unknown
-            for k, v in summary["per_serving"].items():
-                nutrition_by_day[slot["date"]][k] += v
+            if not is_prep_only:
+                for k, v in summary["per_serving"].items():
+                    nutrition_by_day[slot["date"]][k] += v
+                slot_budget = (req.get("meal_macro_budgets") or {}).get(slot["meal_type"])
+                if slot_budget:
+                    b_issues = self._eval_meal_budget(summary["per_serving"], slot_budget)
+                    entry["macro_budget"] = {"status": "ok" if not b_issues else "mismatch", "issues": b_issues}
+                    if b_issues:
+                        warnings.append(
+                            f"{self.core.day_label(slot['date'])} {MEAL_LABEL[slot['meal_type']]} ({recipe['name']}): "
+                            f"Makro-Budget verfehlt ({', '.join(b_issues)})."
+                        )
             meals.append(entry)
 
         shopping: list[dict[str, Any]] = []
@@ -916,10 +1172,17 @@ class PlanningService:
                 continue
             slot_id = new_id("slot")
             slot_ids[slot["key"]] = slot_id
-            self.core.conn.execute("INSERT INTO meal_slot (id, plan_id, date_on, meal_type, recipe_id, lot_id, servings, note, created_at, updated_at) "
-                                   "VALUES (?,?,?,?,?,?,?,?,?,?)",
-                                   (slot_id, plan_id, slot["date"], slot["meal_type"], slot["recipe_id"], slot["lot_id"], slot["servings"],
-                                    slot["reason"], now, now))
+            mat_servings = (
+                float(slot["batch_total_servings"])
+                if slot.get("batch_role") == "cook" and slot.get("batch_total_servings")
+                else slot["servings"]
+            )
+            self.core.conn.execute(
+                "INSERT INTO meal_slot (id, plan_id, date_on, meal_type, recipe_id, lot_id, servings, note, batch_id, batch_role, created_at, updated_at) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                (slot_id, plan_id, slot["date"], slot["meal_type"], slot["recipe_id"], slot["lot_id"], mat_servings,
+                 slot["reason"], slot.get("batch_id"), slot.get("batch_role"), now, now),
+            )
         item_ids: dict[str, str] = {}
         for index, trip in enumerate(internal["trip_results"]):
             by_store: dict[str, list[dict[str, Any]]] = defaultdict(list)

@@ -228,6 +228,26 @@ class Meal(BaseModel):
     servings: float | None = Field(None, description="Nur wenn abweichend von der Haushaltsgröße")
 
 
+class BatchPrep(BaseModel):
+    recipe: str | Recipe = Field(description="Rezeptname oder neues Rezept-Objekt zum Vorkochen (Meal-Prep)")
+    cook_date: str = Field(description="Tag, an dem vorgekocht wird, z. B. 'Sonntag' oder '2026-11-22'")
+    eat_dates: list[str] = Field(description="Tage, an denen die vorgekochten Portionen gegessen werden, z. B. ['Montag','Dienstag','Mittwoch','Donnerstag']")
+    eat_meal_type: str | None = Field(None, description="Mahlzeit für die Esstage, z. B. 'Mittagessen'")
+    cook_meal_type: str | None = Field(None, description="Optional: Slot am Kochtag, falls nicht an cook_date gegessen wird")
+    servings_per_meal: float | None = Field(None, description="Portionen pro Esstag (Standard: Haushaltsgröße)")
+
+
+class MealMacroBudget(BaseModel):
+    min_kcal: float | None = None
+    max_kcal: float | None = None
+    min_protein_g: float | None = None
+    max_protein_g: float | None = None
+    min_carbs_g: float | None = None
+    max_carbs_g: float | None = None
+    min_fat_g: float | None = None
+    max_fat_g: float | None = None
+
+
 class Member(BaseModel):
     name: str
     portion_factor: float | None = Field(None, description="1 = normale Portion, 0.5 = Kind, 1.3 = großer Hunger")
@@ -268,6 +288,8 @@ def _dump(value: Any) -> Any:
         return value.model_dump(exclude_none=True)
     if isinstance(value, list):
         return [_dump(v) for v in value]
+    if isinstance(value, dict):
+        return {k: _dump(v) for k, v in value.items()}
     return value
 
 
@@ -349,15 +371,18 @@ def build_server(
         stores: Annotated[list[str] | None, Field(description="Nur in diesen Läden einkaufen")] = None,
         shopping_days: Annotated[list[str] | None, Field(description="Einkaufstage; ohne Angabe plant der Server sie")] = None,
         servings: Annotated[float | None, Field(description="Portionen pro Mahlzeit, falls abweichend vom Haushalt")] = None,
+        batch_cooking: Annotated[list[BatchPrep] | None, Field(description="Meal-Prep / Vorkochen: z. B. Sonntag 4 Portionen für Mo–Do Mittagessen")] = None,
+        meal_macro_budgets: Annotated[dict[str, MealMacroBudget] | None, Field(description="Makro-Budgets pro Mahlzeitentyp, z. B. {'Mittagessen': {'min_protein_g': 40, 'max_kcal': 700}}")] = None,
     ) -> dict[str, Any]:
         """Erstellt einen Wochen-/Mahlzeitenplan als ENTWURF inkl. Einkaufsliste mit Angeboten, Packungsgrößen und Kosten.
-        Nutze dies bei 'Plan mir die Woche', 'Was essen wir die nächsten Tage'. Der Server nutzt Vorrat und Reste zuerst,
-        beachtet Allergien und Budget und rechnet alle Mengen und Preise. Fehlen gespeicherte Rezepte, schlage selbst
-        Gerichte vor und übergib sie in meals mit Zutaten. Zeige den Vorschlag (Gerichte je Tag, Einkauf je Laden, Summe)
-        und rufe confirm_plan ERST nach Zustimmung auf. Für Änderungen: revise_plan."""
+        Nutze dies bei 'Plan mir die Woche', 'Was essen wir die nächsten Tage', oder Meal-Prep ('Sonntag für Mo–Do vorkochen').
+        Der Server nutzt Vorrat und Reste zuerst, beachtet Allergien, Budget und Makro-Budgets pro Mahlzeit und rechnet alle Mengen
+        und Preise. Fehlen gespeicherte Rezepte, schlage selbst Gerichte vor und übergib sie in meals mit Zutaten. Zeige den
+        Vorschlag (Gerichte je Tag, Einkauf je Laden, Summe) und rufe confirm_plan ERST nach Zustimmung auf. Für Änderungen: revise_plan."""
         return current().plan_meals({"days": days, "start": start, "meal_types": meal_types, "meals": _dump(meals),
                                      "budget_eur": budget_eur, "max_stores": max_stores, "stores": stores,
-                                     "shopping_days": shopping_days, "servings": servings})
+                                     "shopping_days": shopping_days, "servings": servings,
+                                     "batch_cooking": _dump(batch_cooking), "meal_macro_budgets": _dump(meal_macro_budgets)})
 
     @mcp.tool(annotations=write)
     @guarded
@@ -373,6 +398,8 @@ def build_server(
         stores: Annotated[list[str] | None, Field(description="Nur diese Läden; leere Liste = alle erlaubten")] = None,
         shopping_days: list[str] | None = None,
         servings: float | None = None,
+        batch_cooking: Annotated[list[BatchPrep] | None, Field(description="Meal-Prep / Vorkochen ergänzen")] = None,
+        meal_macro_budgets: Annotated[dict[str, MealMacroBudget] | None, Field(description="Makro-Budgets pro Mahlzeitentyp anpassen")] = None,
     ) -> dict[str, Any]:
         """Ändert einen Planvorschlag oder einen bereits bestätigten Plan: 'Dienstag lieber vegetarisch', 'nur ein Laden',
         'Reste am Donnerstag', 'billiger'. Rechnet Bedarf, Einkauf und Kosten neu und liefert eine neue proposal_id.
@@ -380,7 +407,8 @@ def build_server(
         (auch bei bereits bestätigten Plänen, damit Einkaufsliste und Reservierungen angepasst werden)."""
         return current().revise_plan({"proposal_id": proposal_id, "replace_meals": _dump(replace_meals), "meals": _dump(meals),
                                       "days": days, "start": start, "meal_types": meal_types, "budget_eur": budget_eur,
-                                      "max_stores": max_stores, "stores": stores, "shopping_days": shopping_days, "servings": servings})
+                                      "max_stores": max_stores, "stores": stores, "shopping_days": shopping_days, "servings": servings,
+                                      "batch_cooking": _dump(batch_cooking), "meal_macro_budgets": _dump(meal_macro_budgets)})
 
     @mcp.tool(annotations=write)
     @guarded
@@ -570,6 +598,94 @@ def build_server(
         Änderung gar nicht gespeichert, nicht aufrufen, sondern das kurz sagen."""
         return current().undo_last_action()
 
+    @mcp.tool(annotations=read)
+    @guarded
+    def get_proactive_digest(
+        expiry_days: Annotated[int, Field(ge=0, le=14, description="Warnfenster für bald ablaufende Lebensmittel in Tagen")] = 2,
+        include_offers: Annotated[bool, Field(description="Passende Wochenangebote einbeziehen")] = True,
+        offer_limit: Annotated[int, Field(ge=1, le=20, description="Maximale Anzahl Angebots-Highlights")] = 5,
+    ) -> dict[str, Any]:
+        """Erzeugt einen kompakten proaktiven Tages-/Wochen-Digest: bald ablaufende Lebensmittel, heutige Mahlzeiten,
+        Auftau-Erinnerungen für morgen, fällige Haushaltsartikel und passende Wochenangebote – inkl. fertiger Nachricht
+        für Telegram oder Home Assistant."""
+        return current().get_proactive_digest(expiry_days=expiry_days, include_offers=include_offers, offer_limit=offer_limit)
+
+    @mcp.tool(annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent_hint=True, open_world_hint=True))
+    @guarded
+    def import_recipe(
+        url: Annotated[str | None, Field(description="URL eines Rezepts (z. B. Chefkoch, Foodblog mit schema.org JSON-LD)")] = None,
+        html_or_jsonld: Annotated[str | None, Field(description="Optional: direkt eingefügtes HTML oder JSON-LD statt URL-Abruf")] = None,
+        save: Annotated[bool, Field(description="true = direkt im Rezeptbuch speichern (Standard); false = nur als standardisiertes JSON auslesen")] = True,
+        name_override: Annotated[str | None, Field(description="Optional abweichender Rezeptname")] = None,
+        servings_override: Annotated[float | None, Field(description="Optional abweichende Portionszahl")] = None,
+    ) -> dict[str, Any]:
+        """Importiert ein Rezept von einer URL (schema.org JSON-LD) als standardisiertes JSON mit Zutaten, Portionen,
+        Zeiten und Nährwerten und speichert es auf Wunsch direkt im Haushalt."""
+        return current().import_recipe(url=url, html_or_jsonld=html_or_jsonld, save=save,
+                                       name_override=name_override, servings_override=servings_override)
+
+    @mcp.tool(annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent_hint=True, open_world_hint=True))
+    @guarded
+    def lookup_product(
+        barcode: Annotated[str | None, Field(description="EAN/UPC-Barcode (8–14 Ziffern), z. B. '4008400404127'")] = None,
+        query: Annotated[str | None, Field(description="Produktname für Suche bei OpenFoodFacts, falls kein Barcode bekannt")] = None,
+        limit: Annotated[int, Field(ge=1, le=15, description="Maximale Treffer bei Textsuche")] = 5,
+        save_to_catalog: Annotated[bool, Field(description="true = exakte Nährwerte, Packungsgröße und Allergene im Katalog speichern")] = False,
+        ingredient_name: Annotated[str | None, Field(description="Optionaler Katalogname beim Speichern")] = None,
+    ) -> dict[str, Any]:
+        """Schlägt ein konkretes Produkt über Barcode oder Namen bei OpenFoodFacts nach und liefert echte Nährwerte
+        pro 100 g, Packungsgröße und Allergene – auf Wunsch direkt zum Speichern im Katalog."""
+        return current().lookup_product(barcode=barcode, query=query, limit=limit,
+                                        save_to_catalog=save_to_catalog, ingredient_name=ingredient_name)
+
+    # --- MCP Resources -----------------------------------------------------------------------
+    def _resource_json(fn: Callable[[], dict[str, Any]]) -> Callable[[], Any]:
+        @functools.wraps(fn)
+        async def wrapper() -> str:
+            def _invoke() -> str:
+                k = current()
+                result = fn()
+                today = k.today()
+                result["today"] = f"{today.isoformat()} ({k.day_label(today).split('(')[-1].rstrip(')')})"
+                return json.dumps(result, ensure_ascii=False, default=str)
+            return await anyio.to_thread.run_sync(_invoke)
+        return wrapper
+
+    @mcp.resource("kitchen://status", name="kitchen_status", title="Kitchen Status",
+                  description="Live household status: upcoming meals, open shopping trips, expiring items, leftovers, and restock nudges.",
+                  mime_type="application/json")
+    @_resource_json
+    def resource_status() -> dict[str, Any]:
+        return current().get_kitchen_status()
+
+    @mcp.resource("kitchen://shopping-list", name="shopping_list", title="Shopping List",
+                  description="Live open shopping lists grouped by store and supermarket section.",
+                  mime_type="application/json")
+    @_resource_json
+    def resource_shopping_list() -> dict[str, Any]:
+        return current().get_shopping_list()
+
+    @mcp.resource("kitchen://pantry/expiring", name="pantry_expiring", title="Expiring Pantry Items",
+                  description="Live pantry items expiring within the next 3 days.",
+                  mime_type="application/json")
+    @_resource_json
+    def resource_pantry_expiring() -> dict[str, Any]:
+        return current().get_pantry(expiring_within_days=3)
+
+    @mcp.resource("kitchen://plan/current", name="current_plan", title="Current Meal Plan",
+                  description="Active confirmed (or latest draft) meal plan with scheduled slots and batch-cooking links.",
+                  mime_type="application/json")
+    @_resource_json
+    def resource_current_plan() -> dict[str, Any]:
+        return current().get_current_plan()
+
+    @mcp.resource("kitchen://digest", name="proactive_digest", title="Proactive Digest",
+                  description="Proactive daily digest: expiry alerts, tonight's meals, thaw reminders, restock nudges, and offer highlights.",
+                  mime_type="application/json")
+    @_resource_json
+    def resource_digest() -> dict[str, Any]:
+        return current().get_proactive_digest()
+
     @mcp.prompt(name="woche_planen", title="Woche planen")
     def woche_planen() -> str:
         return "Plane mir die nächste Woche (Abendessen). Nutze zuerst, was weg muss, und achte auf Angebote."
@@ -586,6 +702,51 @@ def build_server(
     async def healthz(request):  # type: ignore[no-untyped-def]
         from starlette.responses import JSONResponse
         return JSONResponse({"ok": True, "api_version": API_VERSION})
+
+    async def _digest_http(request):  # type: ignore[no-untyped-def]
+        from starlette.responses import JSONResponse
+        k: Kitchen | None = _active_kitchen.get()
+        if k is None and tenant_manager is not None:
+            auth = request.headers.get("authorization", "")
+            if auth.startswith("Bearer "):
+                bearer = auth[7:].strip()
+                house = tenant_manager.resolve_token(bearer)
+                if house is not None:
+                    k = await anyio.to_thread.run_sync(tenant_manager.get, house)
+                elif oauth_provider is not None:
+                    tok = await oauth_provider.load_access_token(bearer)
+                    if tok and tok.subject:
+                        k = await anyio.to_thread.run_sync(tenant_manager.get, tok.subject)
+        if k is None:
+            k = default_kitchen
+        if k is None:
+            return JSONResponse({"error": "unauthorized"}, status_code=401)
+        try:
+            expiry_days = int(request.query_params.get("expiry_days", "2"))
+        except ValueError:
+            expiry_days = 2
+        include_offers = request.query_params.get("include_offers", "1").lower() not in ("0", "false", "no")
+        try:
+            offer_limit = int(request.query_params.get("offer_limit", "5"))
+        except ValueError:
+            offer_limit = 5
+        kitchen_ref = k
+        result = await anyio.to_thread.run_sync(
+            lambda: kitchen_ref.get_proactive_digest(
+                expiry_days=expiry_days,
+                include_offers=include_offers,
+                offer_limit=offer_limit,
+            )
+        )
+        return JSONResponse(result)
+
+    @mcp.custom_route("/digest", methods=["GET"])
+    async def digest_route(request):  # type: ignore[no-untyped-def]
+        return await _digest_http(request)
+
+    @mcp.custom_route("/api/digest", methods=["GET"])
+    async def api_digest_route(request):  # type: ignore[no-untyped-def]
+        return await _digest_http(request)
 
     if oauth_provider is not None:
         _sec_headers = {

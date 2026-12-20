@@ -18,6 +18,7 @@ INTENT_TOOLS = {
     "get_kitchen_status", "plan_meals", "revise_plan", "confirm_plan", "get_shopping_list", "update_shopping_list",
     "record_purchase", "record_cooking", "skip_meal", "get_pantry", "update_pantry", "find_recipes", "save_recipe",
     "manage_household", "find_offers", "get_insights", "undo_last_action",
+    "get_proactive_digest", "import_recipe", "lookup_product",
 }
 
 
@@ -41,7 +42,7 @@ def test_catalogue_of_tools_guides_the_agent(db):
                 assert 15 <= words <= 150, f"{tool.name}: {words} words"
                 assert tool.annotations is not None
             read_only = {t.name for t in tools if t.annotations.read_only_hint}
-            assert read_only == {"get_kitchen_status", "get_shopping_list", "get_pantry", "find_recipes", "find_offers", "get_insights"}
+            assert read_only == {"get_kitchen_status", "get_shopping_list", "get_pantry", "find_recipes", "find_offers", "get_insights", "get_proactive_digest"}
             assert "get_kitchen_status" in (k.client.instructions or "")
             prompts = {p.name for p in (await k.client.list_prompts()).prompts}
             assert {"woche_planen", "einkauf_erfassen"} <= prompts
@@ -557,7 +558,7 @@ def test_database_from_the_previous_version_is_upgraded(db, tmp_path):
             assert (await k.call("get_pantry"))["data"]["household"] == []
     run(scenario())
     check = sqlite3.connect(db)
-    assert check.execute("PRAGMA user_version").fetchone()[0] == 2
+    assert check.execute("PRAGMA user_version").fetchone()[0] == 3
     assert check.execute("SELECT is_supply FROM ingredient WHERE id = 'ing_old'").fetchone()[0] == 1
 
 
