@@ -3,16 +3,13 @@
 from __future__ import annotations
 
 import asyncio
-import json
-import subprocess
 import sys
 import urllib.error
-import urllib.request
 from pathlib import Path
 
 import pytest
 
-from harness import CARBONARA, CURRY, FIXTURE, LACHS, MONDAY, OMELETT, PASTA, ROOT, http_kitchen, http_server, items, kitchen
+from harness import CARBONARA, CURRY, FIXTURE, LACHS, MONDAY, OMELETT, PASTA, ROOT, items, kitchen
 
 INTENT_TOOLS = {
     "get_kitchen_status", "plan_meals", "revise_plan", "confirm_plan", "get_shopping_list", "update_shopping_list",
@@ -189,7 +186,6 @@ def test_extractor_skips_empty_cards_and_supports_gzip_and_304(monkeypatch):
     """MuskelMarkt extractor drops empty cards, decompresses gzip, and handles HTTP 304 (0 bytes)."""
     import gzip
     import io
-    import urllib.error
     sys.path.insert(0, str(ROOT))
     import muskelmarkt_extractor as ext
 

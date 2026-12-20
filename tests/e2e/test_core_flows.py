@@ -5,14 +5,11 @@ from __future__ import annotations
 import asyncio
 import json
 import subprocess
-import sys
-import urllib.error
-import urllib.request
 from pathlib import Path
 
 import pytest
 
-from harness import CARBONARA, CURRY, FIXTURE, LACHS, MONDAY, OMELETT, PASTA, ROOT, http_kitchen, http_server, items, kitchen
+from harness import CURRY, FIXTURE, LACHS, MONDAY, OMELETT, PASTA, ROOT, items, kitchen
 
 INTENT_TOOLS = {
     "get_kitchen_status", "plan_meals", "revise_plan", "confirm_plan", "get_shopping_list", "update_shopping_list",

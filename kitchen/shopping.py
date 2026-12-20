@@ -267,7 +267,7 @@ class ShoppingService:
                 open_left = self._items(trip["id"])
                 if not open_left:
                     self.core.conn.execute("UPDATE shopping_trip SET status = 'purchased', updated_at = ? WHERE id = ?", (now, trip["id"]))
-            for ing_id, entry in explicit.items():
+            for entry in explicit.values():
                 ing = entry["ing"]
                 qty = entry["qty"] or ing.get("pack_qty") or 1
                 if entry["qty"] is None and not ing.get("is_supply"):

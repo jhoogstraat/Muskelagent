@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import sys
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -124,8 +125,9 @@ def test_proactive_digest_http_endpoint_with_auth(db):
     token = "pi1-cron-secret-token"
     with http_server(db, token=token, day=MONDAY) as base:
         # Unauthenticated must be rejected
-        with pytest.raises(Exception):
+        with pytest.raises(urllib.error.HTTPError) as exc:
             urllib.request.urlopen(f"{base}/digest", timeout=5)
+        assert exc.value.code == 401
 
         # Bearer token succeeds on both /digest and /api/digest
         for path in ("/digest", "/api/digest?expiry_days=3&include_offers=1"):

@@ -815,7 +815,7 @@ class PlanningService:
             totals["offer_savings_cents"] = offer_savings_cents
             totals["offer_savings"] = eur(offer_savings_cents)
         alternatives = []
-        for index, trip in enumerate(trip_results):
+        for trip in trip_results:
             for alt in trip["alternatives"]:
                 alternatives.append({"date": trip["date"], "stores": alt["stores"],
                                      "food_difference": ("+" if alt["delta_cents"] >= 0 else "−") + eur(abs(alt["delta_cents"]))})
