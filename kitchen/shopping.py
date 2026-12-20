@@ -5,7 +5,7 @@ from __future__ import annotations
 import datetime as dt
 import json
 from collections import defaultdict
-from typing import Any
+from typing import Any, Mapping
 
 from .catalog import norm, violations
 from .core import KitchenBase, action, envelope
@@ -23,7 +23,7 @@ class ShoppingService:
         self.pantry = pantry
         self.supplies = supplies
 
-    def price_options(self, ing: dict[str, Any], day: dt.date, stores: dict[str, int]) -> list[Option]:
+    def price_options(self, ing: Mapping[str, Any], day: dt.date, stores: dict[str, int]) -> list[Option]:
         options: list[Option] = []
         for offer in self.core.offers.for_ingredients({ing["id"]}, day).get(ing["id"], []):
             if offer["store"] not in stores or not offer["price_cents"]:
@@ -103,7 +103,7 @@ class ShoppingService:
         def run() -> dict[str, Any]:
             day = self.core.parse_day(date) if date else None
             trips = self._open_trips(store, day)
-            result = []
+            result: list[dict[str, Any]] = []
             for trip in trips:
                 raw_items = self._items(trip["id"])
                 items = [self._item_line(i) for i in raw_items]
@@ -150,6 +150,7 @@ class ShoppingService:
             if add and trip is None:
                 trip = self._new_trip(self.core.match_chain(store) if store else None, day or self.core.today())
             for raw in add or []:
+                assert trip is not None
                 raw = {"name": raw} if isinstance(raw, str) else dict(raw)
                 amount = parse_item(raw["name"], raw.get("qty"), raw.get("unit"))
                 ing = self.core.catalog.resolve(amount.name, kind_hint=amount.kind, details=raw.get("details"))
@@ -161,8 +162,8 @@ class ShoppingService:
                 lines.append(f"+ {self.supplies.qty_label(qty, ing)} {ing['name']}")
             for name in remove or []:
                 found, _ = self.core.catalog.candidates(name)
-                hits = [i for t in (trips or self._open_trips()) for i in self._items(t["id"]) if i["ingredient_id"] == found]
-                if not hits:
+                hits = [i for t in (trips or self._open_trips()) for i in self._items(t["id"]) if found and i["ingredient_id"] == found]
+                if not hits or found is None:
                     warnings.append(f"„{name}“ steht nicht auf der Liste.")
                     continue
                 for item in hits:
@@ -289,7 +290,7 @@ class ShoppingService:
             ask_user, next_actions = [], []
             if affected:
                 meals = sorted({f"{a['day']} {a['recipe']}" for a in affected})
-                subs = self._substitutes([self.core.catalog.candidates(n)[0] for n in missing_lines if self.core.catalog.candidates(n)[0]])
+                subs = self._substitutes([cid for n in missing_lines if (cid := self.core.catalog.candidates(n)[0])])
                 ask_user.append({"question": f"Ohne {', '.join(missing_lines)} fehlt etwas für: {', '.join(meals)}. "
                                              "Ersatz kaufen, Gericht tauschen oder ohne kochen?",
                                  "options": ["Ersatz kaufen", "Gericht tauschen", "ohne kochen"], "substitutes": subs})
@@ -320,7 +321,7 @@ class ShoppingService:
         raise KitchenError("not_found", f"„{name}“ steht nicht auf der Einkaufsliste.",
                            next_actions=[action("get_shopping_list", "Liste prüfen")])
 
-    def _book_line(self, purchase_id: str, ing: dict[str, Any], qty: float, price: int | None, estimate: bool, store: str | None,
+    def _book_line(self, purchase_id: str, ing: Mapping[str, Any], qty: float, price: int | None, estimate: bool, store: str | None,
                    day: dt.date, best_before: dt.date | None, location: str | None, item: dict[str, Any] | None, label: str | None) -> None:
         line_id = new_id("pl")
         self.core.conn.execute("INSERT INTO purchase_line (id, purchase_id, shopping_item_id, ingredient_id, qty, price_cents, price_is_estimate, raw_label) "
@@ -424,7 +425,7 @@ class ShoppingService:
             total = sum(i["est_price_cents"] or 0 for i in self._items(t["id"]) if not i["check_at_home"])
             self.core.conn.execute("UPDATE shopping_trip SET estimated_total_cents = ? WHERE id = ?", (total, t["id"]))
 
-    def _list_item(self, trip: dict[str, Any], ing: dict[str, Any], qty: float, *, manual: bool, restock: bool = False,
+    def _list_item(self, trip: dict[str, Any], ing: Mapping[str, Any], qty: float, *, manual: bool, restock: bool = False,
                    check_at_home: bool = False, rationale: str | None = None, warnings: list[str] | None = None) -> float:
         """Price an item for a trip (offer, own price history, estimate) and put it on the list. Returns the bought qty."""
         stores = {trip["store_name"]: 0} if trip["store_name"] else self.core.allowed_stores()[0]
@@ -459,7 +460,7 @@ class ShoppingService:
                  int(check_at_home), int(manual), int(restock)))
         return qty
 
-    def _not_needed_now(self, ing: dict[str, Any]) -> None:
+    def _not_needed_now(self, ing: Mapping[str, Any]) -> None:
         """The user took a restock item off the list: they still have enough."""
         if ing.get("is_supply"):
             self.supplies.supply_had_enough(ing, self.core.today())

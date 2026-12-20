@@ -324,7 +324,7 @@ def build_server(
             except ToolError:
                 raise
             except Exception as err:
-                log.exception("tool %s failed", fn.__name__)
+                log.exception("tool %s failed", getattr(fn, "__name__", repr(fn)))
                 raise ToolError(json.dumps({"error": {"code": "internal_error", "message": f"{type(err).__name__}: {err}"}},
                                            ensure_ascii=False)) from err
         return wrapper
@@ -624,19 +624,21 @@ def build_server(
                 return HTMLResponse("Authorization request expired. Please reconnect from your AI app.", status_code=400, headers=_sec_headers)
 
             if act == "register":
-                subject, err = oauth_provider.register_user(username, password, invite_code=invite_code)
+                subject, err = await anyio.to_thread.run_sync(
+                    lambda: oauth_provider.register_user(username, password, invite_code=invite_code)
+                )
                 if err or subject is None:
                     body = render_login_page(req_id=req_id, csrf=pending["csrf"], public_signup=oauth_provider.public_signup,
                                              error=err or "Registration failed.", mode="register", username=username)
                     return HTMLResponse(body, status_code=400, headers=_sec_headers)
             else:
-                subject = oauth_provider.authenticate_user(username, password)
+                subject = await anyio.to_thread.run_sync(oauth_provider.authenticate_user, username, password)
                 if subject is None:
                     body = render_login_page(req_id=req_id, csrf=pending["csrf"], public_signup=oauth_provider.public_signup,
                                              error="Invalid household name or password.", mode="login", username=username)
                     return HTMLResponse(body, status_code=401, headers=_sec_headers)
 
-            redirect_url = oauth_provider.complete_authorization(req_id, csrf, subject)
+            redirect_url = await anyio.to_thread.run_sync(oauth_provider.complete_authorization, req_id, csrf, subject)
             return RedirectResponse(redirect_url, status_code=302, headers=_sec_headers)
 
     return mcp

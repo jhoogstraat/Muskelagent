@@ -20,6 +20,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v7
+      - run: uv run ty check kitchen
       - run: uv run pytest -q
 
   publish:

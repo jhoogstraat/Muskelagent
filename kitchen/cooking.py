@@ -25,7 +25,7 @@ class CookingService:
         return "breakfast" if hour < 11 else "lunch" if hour < 16 else "dinner"
 
     def _find_slot(self, recipe: str | None, date: str | None, meal_type: str | None, statuses=("planned",)) -> dict[str, Any] | None:
-        day = self.core.parse_day(date) if date else self.core.today()
+        day = self.core.parse_day(date) or self.core.today()
         marks = ",".join("?" for _ in statuses)
         rows = [dict(r) for r in self.core.conn.execute(
             f"SELECT s.*, coalesce(rc.name, l.label) AS label FROM meal_slot s LEFT JOIN recipe rc ON rc.id = s.recipe_id "
@@ -141,7 +141,7 @@ class CookingService:
             if consumed_lines:
                 summary += f" – abgebucht: {', '.join(consumed_lines[:6])}{' …' if len(consumed_lines) > 6 else ''}"
             next_actions = []
-            if leftover_id:
+            if leftover_id and leftover is not None:
                 summary += f"; {float(leftover):g} Portionen Reste im Kühlschrank"
                 upcoming_slot = self.core.conn.execute(
                     "SELECT date_on, meal_type FROM meal_slot WHERE status = 'planned' AND date_on > ? AND date_on <= ? "
@@ -167,7 +167,7 @@ class CookingService:
                                    next_actions=[action("get_kitchen_status", "Geplante Mahlzeiten ansehen")])
             when = f"{self.core.day_label(slot['date_on'])} {MEAL_LABEL[slot['meal_type']]}"
             if args.get("move_to"):
-                target = self.core.parse_day(args["move_to"])
+                target = self.core.parse_day(args["move_to"]) or self.core.today()
                 mt = self.core.meal_type(args.get("move_to_meal_type"), slot["meal_type"])
                 taken = self.core.conn.execute("SELECT s.id, s.recipe_id, s.lot_id FROM meal_slot s WHERE s.date_on = ? AND s.meal_type = ? AND s.status = 'planned' AND s.id != ?",
                                                (target.isoformat(), mt, slot["id"])).fetchone()

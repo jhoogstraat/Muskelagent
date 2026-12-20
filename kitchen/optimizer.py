@@ -46,7 +46,7 @@ class Need:
 class Choice:
     key: str
     store: str
-    packs: list[tuple[Option, int]]  # option, count (count = qty for loose)
+    packs: list[tuple[Option, int | float]]  # option, count (count = qty for loose)
     purchase_qty: float
     cost_cents: float
     price_cents: float
@@ -54,20 +54,20 @@ class Choice:
     unpriced: bool
 
 
-def _combos(opts: list[Option], need: float) -> list[tuple[list[tuple[Option, int]], float, float]]:
+def _combos(opts: list[Option], need: float) -> list[tuple[list[tuple[Option, int | float]], float, float]]:
     """Pack combinations covering `need` from one store: (packs, qty, price)."""
-    result = []
+    result: list[tuple[list[tuple[Option, int | float]], float, float]] = []
     for o in opts:
         if o.pack_qty is None:
             result.append(([(o, need)], need, o.price_cents * need))
-    packs = sorted((o for o in opts if o.pack_qty), key=lambda o: (o.price_cents / o.pack_qty, o.label))[:3]
+    packs = sorted((o for o in opts if o.pack_qty is not None), key=lambda o: (o.price_cents / (o.pack_qty or 1.0), o.label))[:3]
     if packs:
-        ranges = [range(0, math.ceil(need / o.pack_qty) + 1) for o in packs]
+        ranges = [range(0, math.ceil(need / (o.pack_qty or 1.0)) + 1) for o in packs]
         for counts in itertools.product(*ranges):
-            qty = sum(c * o.pack_qty for c, o in zip(counts, packs))
+            qty = sum(c * (o.pack_qty or 0.0) for c, o in zip(counts, packs))
             if qty + 1e-9 < need or not any(counts):
                 continue
-            chosen = [(o, c) for o, c in zip(packs, counts) if c]
+            chosen: list[tuple[Option, int | float]] = [(o, c) for o, c in zip(packs, counts) if c]
             result.append((chosen, qty, sum(c * o.price_cents for o, c in chosen)))
     return result
 
@@ -106,7 +106,8 @@ def optimize(needs: list[Need], stores: dict[str, int], *, max_stores: int, wast
         for n in needs:
             options = per_store.get(n.key, {})
             if store in options:
-                base = options.get(ANY).cost_cents if ANY in options else options[store].cost_cents * 1.3
+                any_opt = options.get(ANY)
+                base = any_opt.cost_cents if any_opt is not None else options[store].cost_cents * 1.3
                 total += max(0.0, base - options[store].cost_cents)
         return total
 

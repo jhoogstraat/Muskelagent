@@ -5,7 +5,7 @@ from __future__ import annotations
 import copy
 import datetime as dt
 from collections import defaultdict
-from typing import Any
+from typing import Any, Mapping
 
 from .catalog import norm
 from .core import KitchenBase, MEAL_LABEL, MEAL_SHARE, action, envelope
@@ -53,6 +53,7 @@ class PlanningService:
             spec = self._meal_spec(meal, warnings)
             if meal.get("date"):
                 day = self.core.parse_day(meal["date"], ref=start)
+                assert day is not None
                 mt = self.core.meal_type(meal.get("meal_type"), req["meal_types"][0])
                 key = f"{day.isoformat()}:{mt}"
                 if key not in {k for k, _, _ in keys}:
@@ -123,7 +124,8 @@ class PlanningService:
             "start_on": start.isoformat(), "days": days, "meal_types": list(dict.fromkeys(meal_types)),
             "servings": float(args["servings"]) if args.get("servings") else None, "budget_cents": budget_cents,
             "max_stores": int(args.get("max_stores") or hh["max_stores_per_trip"]),
-            "shopping_days": [self.core.parse_day(d, ref=start).isoformat() for d in args.get("shopping_days") or []] or None,
+            "shopping_days": [d.isoformat() for raw_d in args.get("shopping_days") or []
+                              if (d := self.core.parse_day(raw_d, ref=start)) is not None] or None,
             "stores_only": args.get("stores") or None, "assignments": {}, "avoid": {}, "pending": True,
         }
         self._apply_meals(req, args.get("meals") or [], warnings)
@@ -151,7 +153,9 @@ class PlanningService:
             req = jloads(plan["request"])
             if args.get("start") or args.get("days"):
                 if args.get("start"):
-                    req["start_on"] = self.core.parse_day(args["start"]).isoformat()
+                    parsed_start = self.core.parse_day(args["start"])
+                    assert parsed_start is not None
+                    req["start_on"] = parsed_start.isoformat()
                 if args.get("days"):
                     if not 1 <= int(args["days"]) <= 14:
                         raise KitchenError("validation_error", "Ein Plan umfasst 1 bis 14 Tage.")
@@ -169,11 +173,13 @@ class PlanningService:
             if args.get("stores") is not None:
                 req["stores_only"] = args["stores"] or None
             if args.get("shopping_days") is not None:
-                req["shopping_days"] = [self.core.parse_day(d, ref=_d(req["start_on"])).isoformat() for d in args["shopping_days"]] or None
+                req["shopping_days"] = [d.isoformat() for raw_d in args["shopping_days"]
+                                        if (d := self.core.parse_day(raw_d, ref=_d(req["start_on"]))) is not None] or None
             for meal in args.get("replace_meals") or []:
                 if meal.get("date") is None:
                     raise KitchenError("validation_error", "replace_meals braucht date (z. B. „Dienstag“).")
                 day = self.core.parse_day(meal["date"], ref=_d(req["start_on"]))
+                assert day is not None
                 mt = self.core.meal_type(meal.get("meal_type"), req["meal_types"][0])
                 key = f"{day.isoformat()}:{mt}"
                 old = req["assignments"].get(key)
@@ -354,7 +360,7 @@ class PlanningService:
             "SELECT s.date_on, s.meal_type, s.status, coalesce(rc.name, l.label, 'Mahlzeit') AS label FROM meal_slot s "
             "LEFT JOIN recipe rc ON rc.id = s.recipe_id LEFT JOIN lot l ON l.id = s.lot_id "
             "WHERE s.plan_id = ? AND s.status IN ('cooked','skipped')", (plan_id,))}
-        slots = []
+        slots: list[dict[str, Any]] = []
         for key, day, mt in self._slot_keys(req):
             spec = req["assignments"].get(key)
             slot = {"key": key, "date": day, "meal_type": mt, "servings": servings_default, "recipe_id": None, "lot_id": None,
@@ -529,7 +535,7 @@ class PlanningService:
                          "bb": self.pantry.effective_bb(lot, ing), "kind": lot["kind"]})
         return pool
 
-    def _shelf_days(self, ing: dict[str, Any]) -> int:
+    def _shelf_days(self, ing: Mapping[str, Any]) -> int:
         return int(ing.get("shelf_life_days") or 7)
 
     def _simulate(self, slots: list[dict[str, Any]], recipes: dict[str, dict[str, Any]], pool: list[dict[str, Any]],
@@ -613,7 +619,7 @@ class PlanningService:
                               self.shopping.price_options(ing, day, stores)))
         result = optimize(items, stores, max_stores=max_stores, preferred=preferred) if items else \
             {"stores": [], "choices": [], "total_cents": 0, "visit_cents": 0, "waste_cents": 0, "unpriced": [], "alternatives": [], "input_hash": None}
-        choices = []
+        choices: list[dict[str, Any]] = []
         for choice in result["choices"]:
             ing = self.core.catalog.get(choice.key)
             need = next(n for n in items if n.key == choice.key)
@@ -647,7 +653,7 @@ class PlanningService:
                             "base_unit": ing["base_unit"], "pack_count": 1, "pack_qty": ing.get("pack_qty"), "price_cents": price,
                             "price_source": "estimate", "price_confidence": "low", "packs": [], "check_at_home": True, "offer": None})
         return {"date": day.isoformat(), "stores": result["stores"], "choices": choices,
-                "total_cents": sum(c["price_cents"] or 0 for c in choices if not c["check_at_home"]),
+                "total_cents": sum(int(c["price_cents"] or 0) for c in choices if not c["check_at_home"]),
                 "visit_cents": result["visit_cents"], "waste_cents": result.get("waste_cents", 0),
                 "unpriced": [self.core.catalog.get(k)["name"] for k in result["unpriced"]],
                 "alternatives": result.get("alternatives", []), "input_hash": result.get("input_hash")}
@@ -720,7 +726,7 @@ class PlanningService:
                 nutrition_by_day[slot["date"]][k] += v
             meals.append(entry)
 
-        shopping = []
+        shopping: list[dict[str, Any]] = []
         for index, trip in enumerate(trip_results):
             by_store: dict[str, list[dict[str, Any]]] = defaultdict(list)
             for c in trip["choices"]:
