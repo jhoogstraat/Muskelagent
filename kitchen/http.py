@@ -28,8 +28,10 @@ from .status import Kitchen
 _TENANT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 active_kitchen: contextvars.ContextVar[Kitchen | None] = contextvars.ContextVar("active_kitchen", default=None)
 
+# Do not add `form-action 'self'`: CSP Level 3 enforces `form-action` across the 302 redirect
+# after POST /login, which blocks browsers from following OAuth callbacks to external origins.
 _LOGIN_SECURITY_HEADERS = {
-    "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'",
+    "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'",
     "X-Frame-Options": "DENY",
     "Cache-Control": "no-store",
 }
@@ -283,7 +285,7 @@ def register_http_routes(
                     return HTMLResponse(body, status_code=401, headers=_LOGIN_SECURITY_HEADERS)
 
             redirect_url = await anyio.to_thread.run_sync(oauth_provider.complete_authorization, req_id, csrf, subject)
-            return RedirectResponse(redirect_url, status_code=302, headers=_LOGIN_SECURITY_HEADERS)
+            return RedirectResponse(redirect_url, status_code=302, headers={"Cache-Control": "no-store"})
 
 
 def oauth_session_guard(app: ASGIApp, oauth_provider: KitchenOAuthProvider, sessions: SessionRegistry) -> ASGIApp:

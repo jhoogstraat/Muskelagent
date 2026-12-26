@@ -289,6 +289,7 @@ def test_oauth21_public_and_invite_multitenancy(tmp_path):
         login_url = auth_resp.headers["location"]
         page = await client.get(login_url)
         assert page.status_code == 200
+        assert "form-action" not in page.headers.get("content-security-policy", "").lower()
         req_id = re.search(r'name="req" value="([^"]+)"', page.text).group(1)
         csrf = re.search(r'name="csrf" value="([^"]+)"', page.text).group(1)
 
