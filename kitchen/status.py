@@ -27,7 +27,7 @@ GUIDE = """Kurzleitfaden für den Agenten:
 - Der Nutzer nennt nie IDs. Übergib Namen, Mengen als Text ("500 g Hähnchenbrust") und Tage wörtlich ("gestern", "Dienstag").
 - Der Server kennt das heutige Datum (Feld today in jeder Antwort) und den Plan. Frag nicht nach, ob ein Datum oder Gericht
   stimmt – ruf das passende Tool direkt auf; Unstimmigkeiten meldet der Server selbst in ask_user.
-- Profil/Vorlieben/Läden/Allergien direkt mit manage_household speichern (nicht vorher leer abrufen).
+- Profil/Vorlieben/Läden/Allergien/Küchenausstattung (Pfannen, Töpfe, Airfryer, kein Backofen …) direkt mit manage_household speichern (nicht vorher leer abrufen).
 - Planen: plan_meals → Vorschlag zeigen → bei Zustimmung confirm_plan. Nutze offers.top_offers bzw. data.planning_context
   (aktuelle Angebote, bald Ablaufendes, Regeln), um passende Gerichte direkt mit Zutaten an plan_meals zu übergeben.
 - Einkauf, Kochen, Vorrat bucht der Server direkt: record_purchase ("alles außer Feta"), record_cooking, update_pantry. Bei Fehlern: undo_last_action.
@@ -367,8 +367,9 @@ class Kitchen:
         return self.pantry.update_pantry(items, stocktake_location)
 
     def find_recipes(self, query: str | None = None, ingredients: list[str] | None = None,
-                     use_expiring: bool = False, max_minutes: int | None = None, limit: int = 8) -> dict[str, Any]:
-        return self.recipes.find_recipes(query, ingredients, use_expiring, max_minutes, limit)
+                     use_expiring: bool = False, max_minutes: int | None = None, limit: int = 8,
+                     equipment: list[str] | None = None) -> dict[str, Any]:
+        return self.recipes.find_recipes(query, ingredients, use_expiring, max_minutes, limit, equipment=equipment)
 
     def save_recipe(self, data: dict[str, Any]) -> dict[str, Any]:
         return self.recipes.save_recipe(data)

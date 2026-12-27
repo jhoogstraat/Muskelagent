@@ -390,3 +390,92 @@ def test_per_meal_macro_budgets_guide_autofill_and_flag_mismatches(db):
             assert tue["macro_budget"]["status"] == "ok"
 
     run(scenario())
+
+
+# --- 6. Kitchen Equipment (Cookware & Appliances) -------------------------------------------
+def test_kitchen_equipment_management_inference_filtering_and_planning(db):
+    """Household cookware/appliances normalize aliases, infer recipe gear, filter search, and guide planning."""
+    async def scenario():
+        async with kitchen(db, day=MONDAY) as k:
+            # Register owned gear (with aliases, qty, note) + explicitly missing gear (have=False)
+            hh = await k.call(
+                "manage_household",
+                members=[{"name": "Josh"}],
+                stores=[{"name": "Lidl"}],
+                equipment=[
+                    {"name": "Heißluftfritteuse", "note": "5,5 L"},
+                    {"name": "Topf", "qty": 2},
+                    {"name": "Bratpfanne", "note": "28 cm"},
+                    {"name": "Ofen", "have": False},
+                ],
+            )
+            eq = hh["data"]["equipment"]
+            owned_names = {item["name"] for item in eq["owned"]}
+            missing_names = {item["name"] for item in eq["missing"]}
+            assert owned_names == {"Airfryer", "Topf", "Pfanne"}
+            assert missing_names == {"Backofen"}
+            pot = next(i for i in eq["owned"] if i["name"] == "Topf")
+            assert pot["qty"] == 2
+
+            # Undo reverts equipment changes cleanly
+            await k.call("undo_last_action")
+            hh_empty = await k.call("manage_household")
+            assert hh_empty["data"]["equipment"] == {"owned": [], "missing": []}
+
+            # Re-apply equipment
+            await k.call(
+                "manage_household",
+                members=[{"name": "Josh"}],
+                stores=[{"name": "Lidl"}],
+                equipment=[
+                    {"name": "Airfryer"},
+                    {"name": "Pfanne", "note": "28 cm"},
+                    {"name": "Backofen", "have": False},
+                ],
+            )
+
+            # Save an oven recipe (equipment auto-inferred from German instructions -> triggers missing-equipment warning)
+            oven_recipe = {
+                "name": "Ofen-Auflauf",
+                "servings": 2,
+                "ingredients": ["300 g Kartoffeln", "200 g Brokkoli", "100 g Gouda"],
+                "instructions": "Alles in eine Auflaufform geben und bei 200 °C im Backofen 25 Min backen.",
+            }
+            saved_oven = await k.call("save_recipe", recipe=oven_recipe)
+            assert "Backofen" in saved_oven["data"]["equipment"]
+            assert "Auflaufform" in saved_oven["data"]["equipment"]
+            assert any("Backofen" in w for w in saved_oven["warnings"]), saved_oven["warnings"]
+
+            # Save an Airfryer recipe (explicit equipment)
+            airfryer_recipe = {
+                "name": "Airfryer-Hähnchen",
+                "servings": 2,
+                "ingredients": ["400 g Hähnchenbrust", "200 g Brokkoli", "1 EL Olivenöl"],
+                "equipment": ["Heißluftfritteuse"],
+            }
+            saved_af = await k.call("save_recipe", recipe=airfryer_recipe)
+            assert saved_af["data"]["equipment"] == ["Airfryer"]
+
+            # find_recipes hides oven recipe (missing Backofen), supports equipment filter, and surfaces equipment in hints
+            all_found = await k.call("find_recipes")
+            assert [r["name"] for r in all_found["data"]["recipes"]] == ["Airfryer-Hähnchen"]
+            assert any(i["name"] == "Airfryer" for i in all_found["data"]["hints"]["equipment"]["owned"])
+            assert any(i["name"] == "Backofen" for i in all_found["data"]["hints"]["equipment"]["missing"])
+
+            af_found = await k.call("find_recipes", equipment=["Heißluftfritteuse"])
+            assert [r["name"] for r in af_found["data"]["recipes"]] == ["Airfryer-Hähnchen"]
+
+            # plan_meals: auto-fill skips oven recipe; explicitly requesting oven recipe warns about missing Backofen
+            plan = await k.call(
+                "plan_meals",
+                days=2,
+                start=MONDAY,
+                meals=[{"recipe": "Ofen-Auflauf", "date": MONDAY}],
+            )
+            mon = next(m for m in plan["data"]["meals"] if m["date"] == MONDAY)
+            tue = next(m for m in plan["data"]["meals"] if m["date"] == TUESDAY)
+            assert mon["missing_equipment"] == ["Backofen"]
+            assert any("Backofen" in w for w in plan["warnings"])
+            assert tue["recipe"] == "Airfryer-Hähnchen"
+
+    run(scenario())

@@ -7,6 +7,7 @@ from typing import Any
 from .catalog import norm, unknown_details, violations
 from .core import KitchenBase, action, envelope
 from .db import KitchenError, jdumps, jloads, new_id, utc_now
+from .equipment import infer_equipment, normalize_equipment_list
 from .pantry import PantryService
 from .units import fmt_qty, parse_item, to_base
 
@@ -22,6 +23,7 @@ class RecipeService:
             raise KitchenError("not_found", "Rezept nicht gefunden.")
         recipe = dict(row)
         recipe["tags"] = jloads(recipe["tags"], [])
+        recipe["equipment"] = jloads(recipe.get("equipment"), [])
         recipe["ingredients"] = []
         for ri in self.core.conn.execute("SELECT * FROM recipe_ingredient WHERE recipe_id = ? ORDER BY position", (recipe_id,)):
             ing = self.core.catalog.get(ri["ingredient_id"])
@@ -69,7 +71,7 @@ class RecipeService:
                 nutrition[k] += values[k]
         return {
             "name": recipe["name"], "time_min": (recipe["prep_min"] or 0) + (recipe["cook_min"] or 0) or None,
-            "tags": recipe["tags"], "rating": recipe["rating"],
+            "tags": recipe["tags"], "equipment": recipe.get("equipment") or [], "rating": recipe["rating"],
             "per_serving": {k: round(v, 1) for k, v in nutrition.items()}, "nutrition_complete": complete,
             "used_offer_nutrition": used_offer_nutrition,
             "ingredients": [f"{fmt_qty(i['qty_per_serving'] * servings, i['ingredient']['base_unit'])} {i['ingredient']['name']}"
@@ -86,6 +88,12 @@ class RecipeService:
 
     def recipe_unknowns(self, recipe: dict[str, Any], restrictions: list[dict[str, Any]]) -> list[str]:
         return [i["ingredient"]["name"] for i in recipe["ingredients"] if unknown_details(i["ingredient"], restrictions)]
+
+    def recipe_missing_equipment(self, recipe: dict[str, Any], missing_keys: set[str] | None = None) -> list[str]:
+        missing = self.core.missing_equipment_keys() if missing_keys is None else missing_keys
+        if not missing:
+            return []
+        return [eq for eq in recipe.get("equipment") or [] if norm(eq) in missing]
 
     def store_recipe(self, data: dict[str, Any], *, source: str = "agent") -> tuple[dict[str, Any], list[str]]:
         """Create or replace a recipe. `ingredients` are amounts for `servings` portions."""
@@ -131,15 +139,23 @@ class RecipeService:
         now = utc_now()
         existing = self.core.conn.execute("SELECT id FROM recipe WHERE name = ?", (name,)).fetchone()
         recipe_id = existing["id"] if existing else new_id("rec")
-        values = (name, data.get("prep_min"), data.get("cook_min"), jdumps([norm(t) for t in data.get("tags") or []]),
-                  data.get("instructions"), int(bool(data.get("is_meal_prep"))), float(data.get("cooked_shelf_life_days") or 3), source)
+        tags_raw = data.get("tags") or []
+        raw_eq = data.get("equipment")
+        eq_list = (
+            normalize_equipment_list(raw_eq)
+            if raw_eq is not None
+            else infer_equipment(data.get("instructions"), tags_raw)
+        )
+        values = (name, data.get("prep_min"), data.get("cook_min"), jdumps([norm(t) for t in tags_raw]),
+                  data.get("instructions"), jdumps(eq_list), int(bool(data.get("is_meal_prep"))),
+                  float(data.get("cooked_shelf_life_days") or 3), source)
         if existing:
-            self.core.conn.execute("UPDATE recipe SET name=?, prep_min=?, cook_min=?, tags=?, instructions=?, is_meal_prep=?, "
+            self.core.conn.execute("UPDATE recipe SET name=?, prep_min=?, cook_min=?, tags=?, instructions=?, equipment=?, is_meal_prep=?, "
                                    "cooked_shelf_life_days=?, source=?, updated_at=? WHERE id=?", values + (now, recipe_id))
             self.core.conn.execute("DELETE FROM recipe_ingredient WHERE recipe_id = ?", (recipe_id,))
         else:
-            self.core.conn.execute("INSERT INTO recipe (name, prep_min, cook_min, tags, instructions, is_meal_prep, cooked_shelf_life_days, "
-                                   "source, id, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)", values + (recipe_id, now, now))
+            self.core.conn.execute("INSERT INTO recipe (name, prep_min, cook_min, tags, instructions, equipment, is_meal_prep, cooked_shelf_life_days, "
+                                   "source, id, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", values + (recipe_id, now, now))
         merged: dict[str, list] = {}
         for ing, qty, optional, note in rows:
             if ing["id"] in merged:
@@ -157,6 +173,9 @@ class RecipeService:
         reasons = self.recipe_violations(recipe, restrictions)
         if reasons:
             warnings.append("Verstößt gegen Haushaltsregeln: " + "; ".join(reasons))
+        missing_eq = self.recipe_missing_equipment(recipe)
+        if missing_eq:
+            warnings.append("Benötigt fehlende Küchenausstattung: " + ", ".join(missing_eq))
         return recipe, warnings
 
     def save_recipe(self, data: dict[str, Any]) -> dict[str, Any]:
@@ -172,11 +191,14 @@ class RecipeService:
 
     # --- scoring ---------------------------------------------------------------------------------
     def find_recipes(self, query: str | None = None, ingredients: list[str] | None = None, use_expiring: bool = False,
-                     max_minutes: int | None = None, limit: int = 8) -> dict[str, Any]:
+                     max_minutes: int | None = None, limit: int = 8, equipment: list[str] | None = None) -> dict[str, Any]:
         def run() -> dict[str, Any]:
             today = self.core.today()
             stock = self.pantry.stock_map(today)
             restrictions = self.core.restrictions()
+            missing_eq_keys = self.core.missing_equipment_keys()
+            owned_eq_keys = self.core.owned_equipment_keys()
+            wanted_eq = {norm(e) for e in normalize_equipment_list(equipment)}
             wanted = []
             for name in ingredients or []:
                 found, _ = self.core.catalog.candidates(name)
@@ -189,8 +211,14 @@ class RecipeService:
             results = []
             for row in self.core.conn.execute("SELECT id FROM recipe"):
                 recipe = self.recipe(row["id"])
+                rec_eq_keys = {norm(e) for e in recipe.get("equipment") or []}
                 if query and norm(query) not in norm(recipe["name"]) and not any(norm(query) in t for t in recipe["tags"]) \
-                        and not any(norm(query) in norm(i["ingredient"]["name"]) for i in recipe["ingredients"]):
+                        and not any(norm(query) in norm(i["ingredient"]["name"]) for i in recipe["ingredients"]) \
+                        and not any(norm(query) in e for e in rec_eq_keys):
+                    continue
+                if wanted_eq and not (wanted_eq & rec_eq_keys):
+                    continue
+                if self.recipe_missing_equipment(recipe, missing_eq_keys):
                     continue
                 total = (recipe["prep_min"] or 0) + (recipe["cook_min"] or 0)
                 if max_minutes and total and total > max_minutes:
@@ -206,7 +234,7 @@ class RecipeService:
                 if use_expiring and not uses_expiring:
                     continue
                 score = 3 * len(uses_expiring) + 2 * len(set(wanted) & ids) + len(have) / max(1, len(ids)) + (recipe["rating"] or 3) / 5 \
-                    + 0.5 * len(ids & offers)
+                    + 0.5 * len(ids & offers) + (0.4 if rec_eq_keys & owned_eq_keys else 0.0)
                 info = self.recipe_summary(recipe, self.core.servings_default())
                 info.pop("used_offer_nutrition", None)
                 info.update({"have_at_home": have, "missing": [i["ingredient"]["name"] for i in recipe["ingredients"]
@@ -226,6 +254,7 @@ class RecipeService:
                 "top_offers": self.core.offer_highlights(today, limit=8),
                 "restrictions": [f"{r['kind']}: {r['value']}" for r in restrictions],
                 "dislikes": [p["value"] for p in self.core.preferences() if p["weight"] < 0],
+                "equipment": self.core.equipment_summary(),
             }
             if found_recipes:
                 summary = f"{len(found_recipes)} passende gespeicherte Rezepte"

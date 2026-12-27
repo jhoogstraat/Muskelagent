@@ -34,6 +34,7 @@ from .http import (
 from .schemas import (
     BatchPrep,
     BoughtItem,
+    Equipment,
     Item,
     Meal,
     MealMacroBudget,
@@ -285,11 +286,12 @@ def build_server(
         ingredients: Annotated[list[str] | None, Field(description="Soll diese Zutaten verwenden, z. B. ['Zucchini']")] = None,
         use_expiring: Annotated[bool, Field(description="Nur Rezepte, die bald Ablaufendes verwerten")] = False,
         max_minutes: int | None = None,
+        equipment: Annotated[list[str] | None, Field(description="Nur Rezepte für dieses Gerät/Kochgeschirr, z. B. ['Airfryer']")] = None,
     ) -> dict[str, Any]:
-        """Sucht gespeicherte Rezepte, passend zu Vorrat, bald Ablaufendem, Angeboten und Haushaltsregeln:
-        'Was mache ich mit Zucchini?', 'Was Schnelles für heute?'. Findet sich nichts, liefert es Hinweise (Ablaufendes,
-        Regeln), damit du selbst Gerichte vorschlagen kannst. Gefällt dem Nutzer ein Vorschlag: save_recipe oder plan_meals."""
-        return current().find_recipes(query, ingredients, use_expiring, max_minutes)
+        """Sucht gespeicherte Rezepte, passend zu Vorrat, bald Ablaufendem, Angeboten, Küchenausstattung und Haushaltsregeln:
+        'Was mache ich mit Zucchini?', 'Was Schnelles für den Airfryer?'. Findet sich nichts, liefert es Hinweise (Ablaufendes,
+        Regeln, Ausstattung), damit du selbst Gerichte vorschlagen kannst. Gefällt dem Nutzer ein Vorschlag: save_recipe oder plan_meals."""
+        return current().find_recipes(query, ingredients, use_expiring, max_minutes, equipment=equipment)
 
     @mcp.tool(annotations=write)
     @guarded
@@ -307,19 +309,20 @@ def build_server(
         nutrition_targets: Annotated[list[Target] | None, Field(description="Tagesziele, z. B. protein min 140")] = None,
         stores: Annotated[list[StorePref] | None, Field(description="Läden, in denen eingekauft wird oder nicht")] = None,
         preferences: Annotated[list[Preference] | None, Field(description="Weiche Vorlieben/Abneigungen")] = None,
+        equipment: Annotated[list[Equipment] | None, Field(description="Küchenausstattung: Pfannen, Töpfe, Airfryer, Reiskocher oder have=false für fehlende Geräte (z. B. kein Backofen)")] = None,
         weekly_budget_eur: float | None = None,
         max_stores_per_trip: int | None = None,
         default_meal_types: Annotated[list[str] | None, Field(description="Welche Mahlzeiten normalerweise geplant werden")] = None,
         stores_answered: Annotated[bool | None, Field(description="true, wenn der Nutzer keine Läden festlegen will")] = None,
     ) -> dict[str, Any]:
         """Haushaltsprofil ändern oder lesen: 'Ich vertrage keine Laktose', 'Wir sind zu zweit', 'kein Aldi mehr',
-        'Ich will 150 g Protein am Tag', 'Ich mag keine Pilze', 'Budget 70 € pro Woche'. Bei neuen Angaben direkt mit
-        den Änderungen aufrufen (nicht vorher leer lesen). Ohne Argumente: Profil anzeigen."""
+        'Ich will 150 g Protein am Tag', 'Ich habe einen Airfryer, 2 Töpfe und eine 28cm Pfanne, aber keinen Backofen',
+        'Budget 70 € pro Woche'. Bei neuen Angaben direkt mit den Änderungen aufrufen (nicht vorher leer lesen). Ohne Argumente: Profil anzeigen."""
         return current().manage_household({k: v for k, v in {
             "members": _dump(members), "restrictions": _dump(restrictions), "nutrition_targets": _dump(nutrition_targets),
-            "stores": _dump(stores), "preferences": _dump(preferences), "weekly_budget_eur": weekly_budget_eur,
-            "max_stores_per_trip": max_stores_per_trip, "default_meal_types": default_meal_types,
-            "stores_answered": stores_answered}.items() if v is not None})
+            "stores": _dump(stores), "preferences": _dump(preferences), "equipment": _dump(equipment),
+            "weekly_budget_eur": weekly_budget_eur, "max_stores_per_trip": max_stores_per_trip,
+            "default_meal_types": default_meal_types, "stores_answered": stores_answered}.items() if v is not None})
 
     @mcp.tool(annotations=read)
     @guarded

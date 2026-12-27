@@ -612,10 +612,13 @@ class PlanningService:
                     req["assignments"][slot["key"]] = {"lot_id": lot["id"], "label": lot["label"], "source": "auto",
                                                        "reason": slot["reason"]}
                     free -= slot["servings"]
+        missing_eq = self.core.missing_equipment_keys()
+        owned_eq = self.core.owned_equipment_keys()
         candidates = []
         for row in self.core.conn.execute("SELECT id FROM recipe ORDER BY name"):
             recipe = self.recipes.recipe(row["id"])
-            if not self.recipes.recipe_violations(recipe, restrictions):
+            if not self.recipes.recipe_violations(recipe, restrictions) \
+                    and not self.recipes.recipe_missing_equipment(recipe, missing_eq):
                 candidates.append(recipe)
         if not candidates:
             return
@@ -698,6 +701,8 @@ class PlanningService:
                     score -= 600
                 if any(any(l in n for n in names) for l in likes) or tags & likes:
                     score += 100
+                if owned_eq and ({norm(e) for e in recipe.get("equipment") or []} & owned_eq):
+                    score += 60
                 key = (score, recipe["name"])
                 if best is None or (key[0] > best[0][0]) or (key[0] == best[0][0] and key[1] < best[0][1]):
                     best = (key, recipe, reasons)
@@ -722,6 +727,7 @@ class PlanningService:
         meals = []
         open_slots = []
         nutrition_by_day: dict[str, dict[str, float]] = defaultdict(lambda: defaultdict(float))
+        missing_eq_keys = self.core.missing_equipment_keys()
         for slot in slots:
             entry = {"date": slot["date"], "day": self.core.day_label(slot["date"]), "meal_type": slot["meal_type"],
                      "meal": MEAL_LABEL[slot["meal_type"]], "servings": slot["servings"], "source": slot["source"]}
@@ -767,6 +773,13 @@ class PlanningService:
             reasons = self.recipes.recipe_violations(recipe, restrictions)
             if reasons:
                 entry["violations"] = reasons
+            missing_eq = self.recipes.recipe_missing_equipment(recipe, missing_eq_keys)
+            if missing_eq:
+                entry["missing_equipment"] = missing_eq
+                warnings.append(
+                    f"{self.core.day_label(slot['date'])} {MEAL_LABEL[slot['meal_type']]} ({recipe['name']}): "
+                    f"benötigt fehlende Ausstattung ({', '.join(missing_eq)})."
+                )
             unknown = self.recipes.recipe_unknowns(recipe, restrictions)
             if unknown:
                 entry["unchecked_ingredients"] = unknown
@@ -871,6 +884,7 @@ class PlanningService:
             "dislikes": [p["value"] for p in prefs if p["weight"] < 0],
             "likes": [p["value"] for p in prefs if p["weight"] > 0],
             "nutrition_targets": targets,
+            "equipment": self.core.equipment_summary(),
         }
 
     def _nutrition_check(self, by_day: dict[str, dict[str, float]], meal_types: list[str], *,
