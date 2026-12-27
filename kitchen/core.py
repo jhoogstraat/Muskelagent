@@ -13,6 +13,7 @@ from typing import Any, Callable, Mapping
 from .catalog import Catalog, load_seed, norm, parse_restriction, violations
 from .db import (Clock, KitchenError, connect, jdumps, jloads, migrate,
                  new_id, prune_history, revert_event, utc_now)
+from .equipment import canonicalize_equipment
 from .offers import OfferService, OfferStore, offer_metrics, offer_pack_in_base
 from .units import eur
 
@@ -223,6 +224,30 @@ class KitchenBase:
     def store_rows(self) -> list[dict[str, Any]]:
         return [dict(r) for r in self.conn.execute("SELECT * FROM store ORDER BY name")]
 
+    def equipment_rows(self) -> list[dict[str, Any]]:
+        return [dict(r) for r in self.conn.execute("SELECT * FROM equipment ORDER BY category, name")]
+
+    def equipment_summary(self) -> dict[str, list[dict[str, Any]]]:
+        owned: list[dict[str, Any]] = []
+        missing: list[dict[str, Any]] = []
+        for r in self.equipment_rows():
+            item: dict[str, Any] = {"name": r["name"], "category": r["category"]}
+            if r["qty"] is not None:
+                item["qty"] = r["qty"]
+            if r["note"]:
+                item["note"] = r["note"]
+            if r["have"]:
+                owned.append(item)
+            else:
+                missing.append({"name": r["name"], "category": r["category"]})
+        return {"owned": owned, "missing": missing}
+
+    def missing_equipment_keys(self) -> set[str]:
+        return {norm(r["name"]) for r in self.equipment_rows() if not r["have"]}
+
+    def owned_equipment_keys(self) -> set[str]:
+        return {norm(r["name"]) for r in self.equipment_rows() if r["have"]}
+
     def allowed_stores(self, only: list[str] | None = None) -> tuple[dict[str, int], list[str]]:
         hh = self.household()
         rows = self.store_rows()
@@ -422,6 +447,31 @@ class KitchenBase:
                     "INSERT INTO preference (id, kind, value, weight, created_at) VALUES (?,?,?,?,?) "
                     "ON CONFLICT(kind, value) DO UPDATE SET weight = excluded.weight", (new_id("prf"), kind, value, weight, now))
                 changes.append(f"{'mag' if weight > 0 else 'mag nicht'}: {value}")
+            for eq in args.get("equipment") or []:
+                raw_name = str(eq.get("name") or "").strip()
+                if not raw_name:
+                    continue
+                name, category = canonicalize_equipment(raw_name, eq.get("category"))
+                if category not in ("appliance", "cookware", "bakeware", "tool"):
+                    raise KitchenError("validation_error", "Kategorie muss appliance, cookware, bakeware oder tool sein.")
+                if eq.get("remove"):
+                    if self.conn.execute("DELETE FROM equipment WHERE name = ?", (name,)).rowcount:
+                        changes.append(f"Ausstattung „{name}“ entfernt")
+                    continue
+                have = 1 if eq.get("have", True) else 0
+                qty = int(eq["qty"]) if eq.get("qty") is not None else None
+                note = str(eq["note"]).strip() if eq.get("note") else None
+                self.conn.execute(
+                    "INSERT INTO equipment (id, name, category, have, qty, note, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?) "
+                    "ON CONFLICT(name) DO UPDATE SET category = excluded.category, have = excluded.have, "
+                    "qty = coalesce(excluded.qty, equipment.qty), note = coalesce(excluded.note, equipment.note), "
+                    "updated_at = excluded.updated_at",
+                    (new_id("eqp"), name, category, have, qty, note, now, now),
+                )
+                label = f"{qty}× {name}" if qty else name
+                if note:
+                    label += f" ({note})"
+                changes.append(f"Ausstattung: {label}" if have else f"nicht vorhanden: {name}")
             updates: dict[str, Any] = {}
             if args.get("weekly_budget_eur") is not None:
                 updates["weekly_budget_cents"] = int(round(float(args["weekly_budget_eur"]) * 100)) or None
@@ -458,6 +508,7 @@ class KitchenBase:
             "nutrition_targets": targets,
             "stores": [{"name": s["name"], "stance": s["stance"]} for s in self.store_rows()],
             "preferences": [{"kind": p["kind"], "value": p["value"], "like": p["weight"] > 0} for p in self.preferences()],
+            "equipment": self.equipment_summary(),
             "weekly_budget": eur(hh["weekly_budget_cents"]) if hh["weekly_budget_cents"] else None,
             "max_stores_per_trip": hh["max_stores_per_trip"],
             "default_meal_types": [MEAL_LABEL[m] for m in hh["default_meal_types"]],

@@ -10,6 +10,7 @@ from typing import Any, Callable
 
 from .core import KitchenBase, action, envelope
 from .db import KitchenError
+from .equipment import infer_equipment
 from .net import fetch_text as fetch_url_text
 from .recipes import RecipeService
 
@@ -279,6 +280,7 @@ def extract_recipe_from_html(content: str, *, source_url: str | None = None) -> 
     tags = _parse_tags(recipe_node)
     instructions = _parse_instructions(recipe_node.get("recipeInstructions"))
     nutrition = _parse_nutrition(recipe_node.get("nutrition"))
+    equipment = infer_equipment(instructions, tags)
 
     return {
         "schema": "kitchen.recipe.v1",
@@ -287,6 +289,7 @@ def extract_recipe_from_html(content: str, *, source_url: str | None = None) -> 
         "prep_min": prep_min,
         "cook_min": cook_min,
         "tags": tags,
+        "equipment": equipment,
         "ingredients": ingredients,
         "instructions": instructions,
         "nutrition_from_source": nutrition,
@@ -347,6 +350,7 @@ class RecipeImportService:
                 "prep_min": extracted["prep_min"],
                 "cook_min": extracted["cook_min"],
                 "tags": extracted["tags"],
+                "equipment": extracted["equipment"],
                 "instructions": extracted["instructions"],
             }
             try:

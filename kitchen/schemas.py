@@ -41,6 +41,7 @@ class Recipe(BaseModel):
     cook_min: int | None = None
     tags: list[str] | None = Field(None, description="z. B. vegetarisch, schnell, meal-prep, frühstück")
     instructions: str | None = Field(None, description="Kurze Zubereitung")
+    equipment: list[str] | None = Field(None, description="Benötigte Geräte/Kochgeschirr, z. B. ['Backofen', 'Auflaufform'] oder ['Airfryer']")
     cooked_shelf_life_days: float | None = Field(None, description="Wie lange Reste halten (Standard 3)")
 
 
@@ -104,6 +105,15 @@ class Preference(BaseModel):
     value: str = Field(description="Zutat, Kategorie oder Stichwort, z. B. 'Pilze', 'scharf', 'Fisch'")
     like: bool = True
     kind: Literal["ingredient", "tag"] = "ingredient"
+    remove: bool = False
+
+
+class Equipment(BaseModel):
+    name: str = Field(description="Gerät oder Kochgeschirr, z. B. 'Airfryer', 'Pfanne', 'Topf', 'Backofen', 'Reiskocher', 'Stabmixer'")
+    have: bool = Field(True, description="true = vorhanden; false = ausdrücklich nicht vorhanden (z. B. kein Backofen)")
+    qty: int | None = Field(None, ge=1, description="Optional: Anzahl, z. B. 2 Töpfe")
+    note: str | None = Field(None, description="Optional: Größe oder Details, z. B. '28 cm', '5 L', 'Gusseisen'")
+    category: Literal["appliance", "cookware", "bakeware", "tool"] | None = Field(None, description="Optional: appliance, cookware, bakeware, tool")
     remove: bool = False
 
 

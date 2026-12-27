@@ -12,11 +12,11 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 # Tables whose changes are recorded for undo. Every one has a TEXT/INTEGER primary key `id`.
 TRACKED_TABLES = (
-    "household", "member", "restriction", "nutrition_target", "preference", "store",
+    "household", "member", "restriction", "nutrition_target", "preference", "store", "equipment",
     "ingredient", "lot", "reservation", "recipe", "recipe_ingredient", "recipe_rating",
     "meal_plan", "meal_slot", "shopping_trip", "shopping_item", "purchase", "purchase_line",
     "price_observation", "cook_log", "supply_state",
@@ -279,6 +279,19 @@ MIGRATIONS: dict[int, str] = {
     3: """
     ALTER TABLE meal_slot ADD COLUMN batch_id TEXT;
     ALTER TABLE meal_slot ADD COLUMN batch_role TEXT CHECK (batch_role IN ('cook','eat'));
+    """,
+    4: """
+    CREATE TABLE IF NOT EXISTS equipment (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+        category TEXT NOT NULL DEFAULT 'cookware' CHECK (category IN ('appliance','cookware','bakeware','tool')),
+        have INTEGER NOT NULL DEFAULT 1,
+        qty INTEGER,
+        note TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    );
+    ALTER TABLE recipe ADD COLUMN equipment TEXT NOT NULL DEFAULT '[]';
     """,
 }
 

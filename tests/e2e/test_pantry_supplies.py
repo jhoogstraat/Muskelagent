@@ -148,7 +148,7 @@ def test_database_from_the_previous_version_is_upgraded(db, tmp_path):
             assert (await k.call("get_pantry"))["data"]["household"] == []
     run(scenario())
     check = sqlite3.connect(db)
-    assert check.execute("PRAGMA user_version").fetchone()[0] == 3
+    assert check.execute("PRAGMA user_version").fetchone()[0] == 4
     assert check.execute("SELECT is_supply FROM ingredient WHERE id = 'ing_old'").fetchone()[0] == 1
 
 
@@ -186,7 +186,11 @@ def test_database_v2_to_v3_migration_adds_batch_columns(db):
     conn.commit()
 
     migrate(conn)
-    assert conn.execute("PRAGMA user_version").fetchone()[0] == 3
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == 4
     cols = {row["name"] for row in conn.execute("PRAGMA table_info(meal_slot)")}
     assert {"batch_id", "batch_role"} <= cols
+    recipe_cols = {row["name"] for row in conn.execute("PRAGMA table_info(recipe)")}
+    assert "equipment" in recipe_cols
+    tables = {row["name"] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+    assert "equipment" in tables
     conn.close()
